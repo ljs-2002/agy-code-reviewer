@@ -8,6 +8,7 @@
     <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.zh-CN.md"><strong>简体中文</strong></a>
   </p>
   <p>
+    <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
     <img src="https://img.shields.io/badge/version-1.2.5-10b981?style=flat-square" alt="Version 1.2.5" />
@@ -89,7 +90,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](../../releases) 下载 `code-reviewer-v1.2.5.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.2.5.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -100,7 +101,7 @@ flowchart LR
 ### 方式二：从源码构建并自动同步
 
 ```bash
-git clone https://github.com/<your-username>/agy-code-reviewer.git
+git clone https://github.com/ljs-2002/agy-code-reviewer.git
 cd agy-code-reviewer
 npm install
 npm run build

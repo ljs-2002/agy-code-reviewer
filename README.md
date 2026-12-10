@@ -8,6 +8,7 @@
     <a href="README.md"><strong>English</strong></a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
   </p>
   <p>
+    <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
     <img src="https://img.shields.io/badge/version-1.2.5-10b981?style=flat-square" alt="Version 1.2.5" />
@@ -89,7 +90,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.2.5.zip` from [GitHub Releases](../../releases).
+1. Download `code-reviewer-v1.2.5.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -100,7 +101,7 @@ flowchart LR
 ### Option 2: Build & Install from Source
 
 ```bash
-git clone https://github.com/<your-username>/agy-code-reviewer.git
+git clone https://github.com/ljs-2002/agy-code-reviewer.git
 cd agy-code-reviewer
 npm install
 npm run build
