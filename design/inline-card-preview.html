@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Cross Review · 内联卡片视觉稿 v2</title>
+<style>
+/* ==========================================================================
+   1. TOKENS — 全部优先读取 Antigravity 宿主变量，fallback 使用 light-dark()
+      （由 color-scheme 驱动，绝不写死纯黑 / 纯白）
+   ========================================================================== */
+:root {
+  color-scheme: light;
+
+  --crc-bg:          var(--color-background-primary,   light-dark(#fbfbfa, #18181b));
+  --crc-bg-2:        var(--color-background-secondary, light-dark(#f4f4f2, #1f1f23));
+  --crc-bg-3:        var(--color-background-tertiary,  light-dark(#ebebe8, #2a2a2f));
+
+  --crc-text:        var(--color-text-primary,   light-dark(#1d1d20, #ececee));
+  --crc-text-2:      var(--color-text-secondary, light-dark(#5e5e66, #a3a3ad));
+  --crc-text-3:      var(--color-text-tertiary,  light-dark(#8d8d96, #74747e));
+
+  --crc-border:      var(--color-border-primary,   light-dark(#e3e3df, #2f2f35));
+  --crc-border-2:    var(--color-border-secondary, light-dark(#ececE8, #27272c));
+
+  --crc-info:        var(--color-text-info,    light-dark(#3159d6, #8aa6ff));
+  --crc-success:     var(--color-text-success, light-dark(#1f8a4c, #4ccf86));
+  --crc-warning:     var(--color-text-warning, light-dark(#a36200, #e8b04a));
+  --crc-danger:      var(--color-text-danger,  light-dark(#c4352b, #ff7a6e));
+
+  --crc-info-bg:     var(--color-background-info,    color-mix(in srgb, var(--crc-info) 9%, var(--crc-bg)));
+  --crc-success-bg:  var(--color-background-success, color-mix(in srgb, var(--crc-success) 9%, var(--crc-bg)));
+  --crc-warning-bg:  var(--color-background-warning, color-mix(in srgb, var(--crc-warning) 10%, var(--crc-bg)));
+  --crc-danger-bg:   var(--color-background-danger,  color-mix(in srgb, var(--crc-danger) 9%, var(--crc-bg)));
+
+  --crc-info-bd:     var(--color-border-info,    color-mix(in srgb, var(--crc-info) 30%, transparent));
+  --crc-success-bd:  var(--color-border-success, color-mix(in srgb, var(--crc-success) 30%, transparent));
+  --crc-warning-bd:  var(--color-border-warning, color-mix(in srgb, var(--crc-warning) 32%, transparent));
+  --crc-danger-bd:   var(--color-border-danger,  color-mix(in srgb, var(--crc-danger) 30%, transparent));
+
+  --crc-hover:       color-mix(in srgb, var(--crc-text) 6%, transparent);
+
+  --crc-font: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  --crc-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  --crc-radius: 10px;
+  --crc-radius-sm: 6px;
+  --crc-ease: cubic-bezier(.2, .7, .2, 1);
+}
+:root[data-theme="dark"] { color-scheme: dark; }
+
+/* ==========================================================================
+   2. PREVIEW PAGE CHROME（仅视觉稿用，复刻时无需迁移）
+   ========================================================================== */
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: var(--crc-bg);
+  color: var(--crc-text);
+  font: 13px/1.5 var(--crc-font);
+  -webkit-font-smoothing: antialiased;
+}
+.pv-bar {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--crc-border);
+  background: color-mix(in srgb, var(--crc-bg) 88%, transparent);
+  backdrop-filter: blur(10px);
+}
+.pv-title { font-weight: 600; }
+.pv-sub { color: var(--crc-text-3); font-size: 12px; }
+.pv-spacer { flex: 1; }
+.pv-seg {
+  display: inline-flex; padding: 2px; gap: 2px;
+  border: 1px solid var(--crc-border-2); border-radius: 8px; background: var(--crc-bg-3);
+}
+.pv-seg button {
+  height: 24px; padding: 0 10px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--crc-text-2); font: inherit; font-size: 12px; cursor: pointer;
+}
+.pv-seg button[aria-pressed="true"] {
+  background: var(--crc-bg); color: var(--crc-text);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--crc-text) 12%, transparent);
+}
+.pv-stage { max-width: var(--pv-width, 640px); margin: 0 auto; padding: 28px 20px 80px; transition: max-width .2s var(--crc-ease); }
+.pv-label {
+  display: flex; align-items: center; gap: 8px;
+  margin: 28px 0 8px; color: var(--crc-text-3);
+  font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+}
+.pv-label:first-child { margin-top: 0; }
+.pv-label::after { content: ""; flex: 1; height: 1px; background: var(--crc-border-2); }
+/* 模拟聊天流中的上下文行 */
+.pv-chat { color: var(--crc-text-3); font-size: 12px; margin-bottom: 8px; }
+
+/* ==========================================================================
+   3. COMPONENT — .crc  (Cross Review Card)
+   结构：.crc > .crc-head + .crc-body + .crc-foot
+   状态修饰：.crc--running | --changes | --lgtm | --failed | --cancelled
+   ========================================================================== */
+.crc {
+  --crc-accent: var(--crc-text-3);
+  --crc-accent-bg: var(--crc-bg-2);
+  --crc-accent-bd: var(--crc-border);
+  position: relative;
+  border: 1px solid var(--crc-border);
+  border-radius: var(--crc-radius);
+  background: var(--crc-bg);
+  overflow: hidden;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--crc-text) 4%, transparent);
+}
+.crc--running   { --crc-accent: var(--crc-info);    --crc-accent-bg: var(--crc-info-bg);    --crc-accent-bd: var(--crc-info-bd); }
+.crc--changes   { --crc-accent: var(--crc-warning); --crc-accent-bg: var(--crc-warning-bg); --crc-accent-bd: var(--crc-warning-bd); }
+.crc--changes.is-blocking { --crc-accent: var(--crc-danger); --crc-accent-bg: var(--crc-danger-bg); --crc-accent-bd: var(--crc-danger-bd); }
+.crc--lgtm      { --crc-accent: var(--crc-success); --crc-accent-bg: var(--crc-success-bg); --crc-accent-bd: var(--crc-success-bd); }
+.crc--failed    { --crc-accent: var(--crc-danger);  --crc-accent-bg: var(--crc-danger-bg);  --crc-accent-bd: var(--crc-danger-bd); }
+.crc--cancelled { --crc-accent: var(--crc-text-3);  --crc-accent-bg: var(--crc-bg-2);       --crc-accent-bd: var(--crc-border); }
+
+/* 左侧 2px 状态色条：极克制的状态识别 */
+.crc::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px;
+  background: var(--crc-accent); opacity: .9;
+}
+.crc--cancelled::before { opacity: .35; }
+
+/* ---------- 3.1 Head ---------- */
+.crc-head {
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 8px 0 14px;
+  border-bottom: 1px solid var(--crc-border-2);
+  background: var(--crc-bg-2);
+}
+.crc-brand { display: inline-flex; align-items: center; gap: 7px; color: var(--crc-text); white-space: nowrap; }
+.crc-brand-name { font-size: 12px; font-weight: 600; letter-spacing: -.005em; }
+.crc-meta {
+  margin-left: auto; min-width: 0;
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--crc-text-3); font: 11px/1 var(--crc-mono);
+  white-space: nowrap; overflow: hidden;
+}
+.crc-meta-model { overflow: hidden; text-overflow: ellipsis; color: var(--crc-text-2); }
+.crc-meta-sep { opacity: .55; }
+.crc-timer { color: var(--crc-text); font-variant-numeric: tabular-nums; min-width: 4.2ch; text-align: right; }
+
+/* ---------- 3.2 Body ---------- */
+.crc-body { padding: 12px 14px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+
+.crc-status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* 状态徽章 */
+.crc-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 22px; padding: 0 9px 0 7px;
+  border: 1px solid var(--crc-accent-bd); border-radius: 999px;
+  background: var(--crc-accent-bg); color: var(--crc-accent);
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.crc--cancelled .crc-badge { color: var(--crc-text-2); }
+
+/* 计数胶囊（分段式） */
+.crc-counts {
+  margin-left: auto;
+  display: inline-flex; align-items: stretch;
+  height: 22px;
+  border: 1px solid var(--crc-border); border-radius: 999px;
+  overflow: hidden; font-size: 11.5px; white-space: nowrap;
+}
+.crc-count {
+  display: inline-flex; align-items: center; gap: 4px; padding: 0 9px;
+  color: var(--crc-text-3);
+}
+.crc-count + .crc-count { border-left: 1px solid var(--crc-border-2); }
+.crc-count b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.crc-count--blocking.is-hit   { color: var(--crc-danger);  background: var(--crc-danger-bg); }
+.crc-count--risk.is-hit       { color: var(--crc-warning); background: var(--crc-warning-bg); }
+.crc-count--suggestion.is-hit { color: var(--crc-info); }
+
+/* 摘要：最多 3 行；中文自然断行、英文单词不切半 */
+.crc-summary {
+  margin: 0; color: var(--crc-text);
+  line-height: 1.55;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+  overflow: hidden;
+  word-break: normal; overflow-wrap: break-word; line-break: auto;
+  text-wrap: pretty;
+}
+.crc-summary code {
+  font: .92em var(--crc-mono); padding: .05em .35em; border-radius: 4px; background: var(--crc-bg-3);
+}
+.crc-summary--muted { color: var(--crc-text-2); -webkit-line-clamp: 2; }
+
+/* ---------- 3.3 Running block ---------- */
+.crc-live { display: flex; align-items: center; gap: 10px; }
+.crc-pulse {
+  position: relative; width: 8px; height: 8px; flex-shrink: 0;
+  border-radius: 50%; background: var(--crc-info);
+}
+.crc-pulse::after {
+  content: ""; position: absolute; inset: -4px; border-radius: 50%;
+  background: var(--crc-info); opacity: .25;
+  animation: crc-breathe 1.8s ease-in-out infinite;
+}
+@keyframes crc-breathe {
+  0%, 100% { transform: scale(.6); opacity: .28; }
+  50%      { transform: scale(1.25); opacity: 0; }
+}
+.crc-action { min-width: 0; flex: 1; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crc-action code { font: 500 .94em var(--crc-mono); color: var(--crc-text); }
+.crc-turns { flex-shrink: 0; color: var(--crc-text-3); font: 11px var(--crc-mono); font-variant-numeric: tabular-nums; }
+.crc-turns b { color: var(--crc-text); font-weight: 600; }
+
+.crc-progress {
+  position: relative; height: 3px; border-radius: 999px;
+  background: var(--crc-bg-3); overflow: hidden;
+}
+.crc-progress-fill {
+  position: absolute; inset: 0 auto 0 0; width: var(--crc-pct, 0%);
+  border-radius: inherit; background: var(--crc-info);
+  transition: width .4s var(--crc-ease);
+}
+.crc-progress-fill::after { /* 流光：只在已完成段内流动，克制 */
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--crc-bg) 55%, transparent), transparent);
+  transform: translateX(-100%);
+  animation: crc-sheen 1.6s var(--crc-ease) infinite;
+}
+@keyframes crc-sheen { to { transform: translateX(100%); } }
+
+.crc-trail { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.crc-trail li {
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  color: var(--crc-text-3); font-size: 11.5px;
+}
+.crc-trail-turn { flex-shrink: 0; width: 22px; font: 10.5px var(--crc-mono); opacity: .8; }
+.crc-trail-tool { flex-shrink: 0; font: 11px var(--crc-mono); color: var(--crc-text-2); }
+.crc-trail-arg  { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--crc-mono); font-size: 11px; }
+.crc-trail .icon { flex-shrink: 0; color: var(--crc-success); }
+
+/* ---------- 3.4 Error block ---------- */
+.crc-error {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px; border-radius: var(--crc-radius-sm);
+  background: var(--crc-danger-bg);
+  border: 1px solid var(--crc-danger-bd);
+}
+.crc-error-title { color: var(--crc-danger); font-weight: 600; font-size: 12.5px; }
+.crc-error-detail {
+  color: var(--crc-text-2); font: 11px/1.5 var(--crc-mono);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 3.5 Foot ---------- */
+.crc-foot {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 34px; padding: 0 6px 0 16px;
+  border-top: 1px solid var(--crc-border-2);
+}
+.crc-id {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--crc-text-3); font: 11px var(--crc-mono);
+}
+.crc-hint {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+  color: var(--crc-text-3); font-size: 11.5px; white-space: nowrap;
+}
+
+/* ---------- 3.6 Buttons ---------- */
+.crc-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 24px; padding: 0 8px;
+  border: 1px solid transparent; border-radius: var(--crc-radius-sm);
+  background: transparent; color: var(--crc-text-2);
+  font: 500 12px var(--crc-font); white-space: nowrap; cursor: pointer;
+  transition: background .12s var(--crc-ease), color .12s var(--crc-ease), border-color .12s;
+}
+.crc-btn:hover { background: var(--crc-hover); color: var(--crc-text); }
+.crc-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--crc-info) 60%, transparent); outline-offset: 1px; }
+.crc-btn--cancel { border-color: var(--crc-border); color: var(--crc-text-2); }
+.crc-btn--cancel:hover { color: var(--crc-danger); border-color: var(--crc-danger-bd); background: var(--crc-danger-bg); }
+.crc-btn--open { margin-left: auto; }
+.crc-btn--open .icon { transition: transform .15s var(--crc-ease); }
+.crc-btn--open:hover .icon { transform: translateX(2px); }
+
+/* ---------- 3.7 Icon ---------- */
+.icon { display: block; flex-shrink: 0; }
+
+/* ---------- 3.8 Narrow container (side pane / small chat column) ---------- */
+@container crc (max-width: 440px) {
+  .crc-counts { margin-left: 0; }
+  .crc-count { padding: 0 7px; }
+  .crc-hint-text { display: none; }
+  .crc-meta-mode { display: none; }
+}
+.crc-wrap { container: crc / inline-size; }
+
+@media (prefers-reduced-motion: reduce) {
+  .crc-pulse::after, .crc-progress-fill::after { animation: none; }
+}
+</style>
+</head>
+<body>
+
+<!-- ======================= SVG SPRITE（1.5px stroke） ======================= -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 24 24"><rect x="2.75" y="2.75" width="18.5" height="18.5" rx="5"/><path d="M9 8.5 5.75 12 9 15.5M15 8.5l3.25 3.5L15 15.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M17 7 7 17M7 7l10 10"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 12.2l2.4 2.4 4.6-5"/></symbol>
+    <symbol id="i-circle-x" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.6 3.2 17a2 2 0 0 0 1.7 3h14.2a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9.5v4M12 16.8h.01"/></symbol>
+    <symbol id="i-slash" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M6 18 18 6"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5l1.5-1.5Z"/><path d="M10 20.5h4"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></symbol>
+  </defs>
+</svg>
+
+<!-- ======================= PREVIEW TOOLBAR ======================= -->
+<header class="pv-bar">
+  <span class="pv-title">Cross Review · 内联卡片</span>
+  <span class="pv-sub">视觉稿 v2 · 5 种状态</span>
+  <span class="pv-spacer"></span>
+  <div class="pv-seg" role="group" aria-label="宽度">
+    <button type="button" data-width="640px" aria-pressed="true">聊天 640</button>
+    <button type="button" data-width="400px" aria-pressed="false">窄栏 400</button>
+  </div>
+  <div class="pv-seg" role="group" aria-label="主题">
+    <button type="button" data-theme="light" aria-pressed="true">浅色</button>
+    <button type="button" data-theme="dark" aria-pressed="false">深色</button>
+  </div>
+</header>
+
+<main class="pv-stage">
+
+  <!-- ============================ 1. RUNNING ============================ -->
+  <div class="pv-label">1 · 运行中 Running · Deep</div>
+  <div class="pv-chat">Agent 调用 cross_review · repo: ml-pipeline</div>
+  <div class="crc-wrap">
+    <article class="crc crc--running" aria-busy="true">
+      <header class="crc-head">
+        <span class="crc-brand">
+          <svg class="icon" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-logo"/></svg>
+          <span class="crc-brand-name">Cross Review</span>
+        </span>
+        <span class="crc-meta">
+          <span class="crc-meta-model">gpt-5.6-sol</span>
+          <span class="crc-meta-sep crc-meta-mode">·</span>
+          <span class="crc-meta-mode">Deep</span>
+          <span class="crc-meta-sep">·</span>
+          <span class="crc-timer" data-timer-start="42.3">42.3 s</span>
+        </span>
+        <button type="button" class="crc-btn crc-btn--cancel" aria-label="取消审查">
+          <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-x"/></svg>
+          取消
+        </button>
+      </header>
+
+      <div class="crc-body">
+        <div class="crc-live">
+          <span class="crc-pulse" aria-hidden="true"></span>
+          <span class="crc-action">正在读取 <code>src/train/trainer.py</code></span>
+          <span class="crc-turns">第 <b>4</b> / 10 轮</span>
+        </div>
+        <div class="crc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="10" aria-valuenow="4" style="--crc-pct: 40%">
+          <span class="crc-progress-fill"></span>
+        </div>
+        <ol class="crc-trail" aria-label="最近探索足迹">
+          <li>
+            <span class="crc-trail-turn">T3</span>
+            <span class="crc-trail-tool">grep_search</span>
+            <span class="crc-trail-arg">"gradient_accumulation_steps" · 7 处命中</span>
+          </li>
+          <li>
+            <span class="crc-trail-turn">T2</span>
+            <span class="crc-trail-tool">git_diff</span>
+            <span class="crc-trail-arg">--stat · 4 files changed, +128 −41</span>
+          </li>
+        </ol>
+      </div>
+
+      <footer class="crc-foot">
+        <span class="crc-id">task_7f3a9c21e4</span>
+        <span class="crc-hint">
+          <svg class="icon" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bell"/></svg>
+          <span class="crc-hint-text">后台运行中，完成后自动通知</span>
+        </span>
+      </footer>
+    </article>
+  </div>
+
+  <!-- ====================== 2. CHANGES REQUESTED ====================== -->
+  <div class="pv-label">2 · 完成 · 需修改 Changes Requested</div>
+  <div class="crc-wrap">
+    <article class="crc crc--changes is-blocking">
+      <header class="crc-head">
+        <span class="crc-brand">
+          <svg class="icon" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-logo"/></svg>
+          <span class="crc-brand-name">Cross Review</span>
+        </span>
+        <span class="crc-meta">
+          <span class="crc-meta-model">claude-opus-4-7</span>
+          <span class="crc-meta-sep crc-meta-mode">·</span>
+          <span class="crc-meta-mode">Deep 7 轮</span>
+          <span class="crc-meta-sep">·</span>
+          <span>96.8 s</span>
+        </span>
+      </header>
+
+      <div class="crc-body">
+        <div class="crc-status-row">
+          <span class="crc-badge">
+            <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-circle-x"/></svg>
+            需要修改
+          </span>
+          <span class="crc-counts" aria-label="2 阻塞，1 风险，3 建议">
+            <span class="crc-count crc-count--blocking is-hit"><b>2</b> 阻塞</span>
+            <span class="crc-count crc-count--risk is-hit"><b>1</b> 风险</span>
+            <span class="crc-count crc-count--suggestion is-hit"><b>3</b> 建议</span>
+          </span>
+        </div>
+        <p class="crc-summary">
+          <code>Trainer.step()</code> 在启用 gradient accumulation 时于每个 micro-batch 都调用了 <code>optimizer.zero_grad()</code>，导致梯度累积实际失效；同时 checkpoint resume 逻辑未恢复 LR scheduler state，恢复训练后学习率会从 warmup 起点重新开始，影响 multi-node fine-tuning reproducibility 与最终收敛表现。
+        </p>
+      </div>
+
+      <footer class="crc-foot">
+        <span class="crc-id">rev_20261206184212_9c4e1a</span>
+        <button type="button" class="crc-btn crc-btn--open">
+          查看完整报告
+          <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"/></svg>
+        </button>
+      </footer>
+    </article>
+  </div>
+
+  <!-- ============================ 3. LGTM ============================ -->
+  <div class="pv-label">3 · 完成 · 通过 LGTM</div>
+  <div class="crc-wrap">
+    <article class="crc crc--lgtm">
+      <header class="crc-head">
+        <span class="crc-brand">
+          <svg class="icon" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-logo"/></svg>
+          <span class="crc-brand-name">Cross Review</span>
+        </span>
+        <span class="crc-meta">
+          <span class="crc-meta-model">gpt-5.6-sol</span>
+          <span class="crc-meta-sep crc-meta-mode">·</span>
+          <span class="crc-meta-mode">Quick</span>
+          <span class="crc-meta-sep">·</span>
+          <span>11.2 s</span>
+        </span>
+      </header>
+
+      <div class="crc-body">
+        <div class="crc-status-row">
+          <span class="crc-badge">
+            <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-circle-check"/></svg>
+            LGTM
+          </span>
+          <span class="crc-counts" aria-label="0 阻塞，0 风险，1 建议">
+            <span class="crc-count crc-count--blocking"><b>0</b> 阻塞</span>
+            <span class="crc-count crc-count--risk"><b>0</b> 风险</span>
+            <span class="crc-count crc-count--suggestion is-hit"><b>1</b> 建议</span>
+          </span>
+        </div>
+        <p class="crc-summary crc-summary--muted">
+          重构后的 <code>DataCollator</code> 与原实现逐条行为一致，padding 与 attention mask 边界均已核验；仅建议为空 batch 补一条单测。
+        </p>
+      </div>
+
+      <footer class="crc-foot">
+        <span class="crc-id">rev_20261206183055_2b7d0f</span>
+        <button type="button" class="crc-btn crc-btn--open">
+          查看完整报告
+          <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"/></svg>
+        </button>
+      </footer>
+    </article>
+  </div>
+
+  <!-- ============================ 4. FAILED ============================ -->
+  <div class="pv-label">4 · 失败 Failed</div>
+  <div class="crc-wrap">
+    <article class="crc crc--failed">
+      <header class="crc-head">
+        <span class="crc-brand">
+          <svg class="icon" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-logo"/></svg>
+          <span class="crc-brand-name">Cross Review</span>
+        </span>
+        <span class="crc-meta">
+          <span class="crc-meta-model">claude-opus-4-7</span>
+          <span class="crc-meta-sep crc-meta-mode">·</span>
+          <span class="crc-meta-mode">Deep 2 轮</span>
+          <span class="crc-meta-sep">·</span>
+          <span>120.0 s</span>
+        </span>
+      </header>
+
+      <div class="crc-body">
+        <div class="crc-status-row">
+          <span class="crc-badge">
+            <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-alert"/></svg>
+            审查失败
+          </span>
+        </div>
+        <div class="crc-error" role="alert">
+          <span class="crc-error-title">中转站响应超时 · HTTP 502</span>
+          <span class="crc-error-detail">POST https://api.example-relay.dev/v1/messages → 502 Bad Gateway (upstream timed out after 120000 ms)。可在 Code Reviewer 面板中切换线路或调高超时后重试。</span>
+        </div>
+      </div>
+
+      <footer class="crc-foot">
+        <span class="crc-id">task_b81e05d6aa</span>
+      </footer>
+    </article>
+  </div>
+
+  <!-- =========================== 5. CANCELLED =========================== -->
+  <div class="pv-label">5 · 已取消 Cancelled</div>
+  <div class="crc-wrap">
+    <article class="crc crc--cancelled">
+      <header class="crc-head">
+        <span class="crc-brand">
+          <svg class="icon" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-logo"/></svg>
+          <span class="crc-brand-name">Cross Review</span>
+        </span>
+        <span class="crc-meta">
+          <span class="crc-meta-model">gpt-5.6-sol</span>
+          <span class="crc-meta-sep crc-meta-mode">·</span>
+          <span class="crc-meta-mode">Deep</span>
+        </span>
+      </header>
+
+      <div class="crc-body">
+        <div class="crc-status-row">
+          <span class="crc-badge">
+            <svg class="icon" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-slash"/></svg>
+            已取消
+          </span>
+        </div>
+        <p class="crc-summary crc-summary--muted">已于第 3 轮取消（耗时 18.4 s），未生成审查报告。</p>
+      </div>
+
+      <footer class="crc-foot">
+        <span class="crc-id">task_4c09e7f2b3</span>
+      </footer>
+    </article>
+  </div>
+
+</main>
+
+<script>
+/* 仅视觉稿交互：主题 / 宽度切换 + 运行中秒表。动画本身全部为纯 CSS。 */
+(() => {
+  const root = document.documentElement;
+  document.querySelectorAll('[data-theme]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      root.dataset.theme = btn.dataset.theme;
+      document.querySelectorAll('[data-theme]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    });
+  });
+  document.querySelectorAll('[data-width]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelector('.pv-stage').style.setProperty('--pv-width', btn.dataset.width);
+      document.querySelectorAll('[data-width]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    });
+  });
+  const timer = document.querySelector('[data-timer-start]');
+  if (timer) {
+    const t0 = performance.now() - parseFloat(timer.dataset.timerStart) * 1000;
+    const tick = () => { timer.textContent = ((performance.now() - t0) / 1000).toFixed(1) + ' s'; };
+    setInterval(tick, 100);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+.code-reviewer/
+*.log
+.DS_Store
+Thumbs.db

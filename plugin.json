@@ -1,0 +1,12 @@
+{
+  "name": "code-reviewer",
+  "displayName": "Code Reviewer",
+  "version": "1.2.5",
+  "description": "Independent cross-model code review powered by external LLM APIs (OpenAI Chat/Responses, Anthropic Messages, relays) with zero main-conversation context bloat.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use an external model to run a deep cross-review on my current changes",
+    "Run a quick external code review focusing on security and edge cases",
+    "Open the Code Reviewer panel to configure API profiles and view past reports"
+  ]
+}

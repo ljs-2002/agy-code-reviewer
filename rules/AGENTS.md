@@ -1,0 +1,28 @@
+# Code Reviewer Trigger & Usage Rules
+
+1. **Explicit Invocation Only**: Call the `cross_review` MCP tool **only** when the user explicitly asks for an external model code review or independent cross-check (for example: "用外部模型帮我核查一下", "做一次交叉审查", "run a cross review").
+2. **No Automatic Reviews**: **Never** automatically call `cross_review` during normal coding, refactoring, debugging, or after completing routine edits unless the user explicitly requested it in that turn.
+3. **Strict Pass-by-Reference (Zero Context Bloat)**:
+   - Pass only minimal metadata to `cross_review`:
+     - `repo_path`: absolute path to the repository root
+     - `intent`: 1-2 concise sentences summarizing what the changes aim to do
+     - Optional `focus`: specific risk areas or invariants to prioritize
+     - Optional `files`: relative file paths to focus on
+     - Optional `git_ref`: commit range or ref if reviewing historical commits
+     - Optional `mode`: `"deep"` (default, multi-turn read-only inspection) or `"quick"` (single-turn fast check)
+     - Optional `profile`: profile name or ID if the user requests a specific configured model/provider
+   - **Never** paste source code, file contents, or diffs into `intent`, `focus`, or any other parameter of `cross_review`. The MCP server reads diffs and files directly inside its own process.
+4. **Async Background Wait (Zero Polling, Auto-Wakeup)**:
+   - `cross_review` starts the review asynchronously in the background and returns immediately (`< 1s`) with `status: running`, `job_id`, and `wait_command`.
+   - As soon as `cross_review` returns `status: running` with `wait_command`, **immediately** execute that exact `wait_command` using `run_command` with `WaitMsBeforeAsync: 500` (so it runs as a background task).
+   - **Never** use `schedule` / timers to poll, and **never** poll in a shell loop or call `manage_task` repeatedly. After launching `wait_command`, briefly tell the user the review has started and **end your turn** so Antigravity automatically wakes you when `wait_job.py` exits.
+   - When woken up with the background task's stdout (containing the concise verdict, issue list with `file:line` ranges, `Review ID`, and `Full Report` path saved temporarily under `<repo_path>/.code-reviewer/reports/`), **immediately call `show_review_result(review_id=...)`** (or `show_review_result(job_id=...)` if failed/cancelled) so the final Cross Review result card remains permanently visible in the conversation, then summarize and report the verified findings directly to the user.
+   - **On-Demand Full Report Reading**: Do **not** read the `Full Report` file automatically after a review finishes (the concise conclusion from `wait_job.py` is sufficient for reporting to the user). Only read `Full Report` on demand when you need full details/suggestions to fix a specific issue or when the user asks to inspect it.
+5. **Pragmatic Triage (Filter Over-Defensive Noise by Default)**:
+   - Independently verify each reported `blocking` / `risk` item against the actual codebase and runtime context before recommending or applying code changes.
+   - **By default, filter out or downgrade over-defensive findings** (unless the user explicitly asks for defensive hardening or adversarial security auditing in that turn) using first-principles judgment:
+     - **No concrete realistic trigger**: hypothetical misuse of trusted internal callers, pathological inputs on self-generated internal files, or speculative future scenarios;
+     - **Mismatched threat model or scale**: importing untrusted-web/multi-tenant security paranoia, exotic environment assumptions, or extra audit completeness beyond the project's actual trust boundary and contract;
+     - **Redundant or out-of-scope hardening**: layering secondary checks over already-strong invariants/verifications, broad `try/except` wrappers that mask errors over fail-fast behavior, or blaming upstream library native behavior outside the change.
+   - Focus your report and proposed fixes strictly on **verified, real bugs and high-signal risks** (always citing their `file:line`). Do not blindly add defensive boilerplate; if over-defensive items were filtered out, briefly note it in 1 line (e.g., "已默认忽略 N 条过度防御性建议，可在完整报告中查看").
+6. **Configuration & Secrets**: Never ask the user to paste API keys into chat. If no review profile is configured or the user wants to manage profiles, models, proxies, or full reports, guide them to open the **Code Reviewer** UI (via `open_code_reviewer`, the sidebar entry, or the side-pane `+` menu).

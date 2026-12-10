@@ -1,0 +1,1341 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const execFileAsync = promisify(execFile);
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const SERVER_BUNDLE = path.join(ROOT, "dist", "server.cjs");
+const UI_BUNDLE = path.join(ROOT, "dist", "ui.html");
+const WAIT_SCRIPT = path.join(ROOT, "wait_job.py");
+const PYTHON_BIN = process.platform === "win32" ? "python" : "python3";
+
+function startMockLlmServer() {
+  const recordedRequests = [];
+  let chatTurn = 0;
+  let responsesTurn = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const body = rawBody ? JSON.parse(rawBody) : null;
+      recordedRequests.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body,
+      });
+
+      const auth = req.headers["authorization"] || "";
+      const xKey = req.headers["x-api-key"] || "";
+      if (auth === "Bearer bad-key" || xKey === "bad-key") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+        return;
+      }
+
+      if (req.method === "GET" && req.url?.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "gpt-5.6-sol", owned_by: "openai" },
+              { id: "claude-opus-4-7", owned_by: "anthropic" },
+            ],
+          }),
+        );
+        return;
+      }
+
+      // Slow cancel test route
+      if (req.url?.includes("/slow-cancel/")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": keep-alive\n\n");
+        const timer = setTimeout(() => {
+          try {
+            res.end();
+          } catch {}
+        }, 30_000);
+        req.on("close", () => clearTimeout(timer));
+        return;
+      }
+
+      // OpenAI Chat Completions (SSE streaming!)
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        assert.equal(body.stream, true, "OpenAI Chat must enable stream: true");
+
+        const isPing = body?.messages?.some(
+          (m) => typeof m.content === "string" && m.content.includes("Ping. Reply with OK"),
+        );
+        if (isPing) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        chatTurn++;
+        if (chatTurn === 1) {
+          // Stream tool calls: git_diff + ipynb read + traversal escape check
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "call_1", type: "function", function: { name: "git_diff", arguments: "{}" } },
+                      {
+                        index: 1,
+                        id: "call_nb",
+                        type: "function",
+                        function: { name: "read_file", arguments: '{"file_path":' },
+                      },
+                      {
+                        index: 2,
+                        id: "call_escape",
+                        type: "function",
+                        function: { name: "read_file", arguments: '{"file_path":"../../outside.txt"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 1, function: { arguments: '"notebook.ipynb"}' } },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Verify ipynb base64 was stripped & path traversal was blocked
+        const nbMsg = body.messages.find((m) => m.tool_call_id === "call_nb");
+        assert.ok(nbMsg?.content.includes("[omitted image/png base64 output]"), "ipynb base64 image must be stripped");
+        assert.ok(!nbMsg?.content.includes("AAAA_SUPER_LONG_BASE64"), "raw base64 payload must not be present");
+        const escMsg = body.messages.find((m) => m.tool_call_id === "call_escape");
+        assert.ok(escMsg?.content.includes("escapes repository root"));
+
+        // Return JSON containing nested ```ts code fences inside markdown_report!
+        const finalJson = JSON.stringify({
+          verdict: "changes_requested",
+          summary: "Found 1 blocking bug and 1 risk in calc.js.",
+          findings: [
+            {
+              severity: "blocking",
+              title: "Division by zero returns Infinity",
+              file: "src/calc.js",
+              line: 5,
+              detail: "divide(a, b) does not guard against b === 0.",
+              suggestion: "Throw RangeError when b === 0.",
+            },
+            {
+              severity: "risk",
+              title: "No NaN check on inputs",
+              file: "src/calc.js",
+              line: 2,
+              detail: "NaN propagates silently.",
+            },
+            {
+              severity: "suggestion",
+              title: "Add unit tests for divide",
+              file: "src/calc.js",
+              detail: "Cover edge cases.",
+            },
+          ],
+          markdown_report:
+            "## Report\n\n```ts\nfunction divide(a: number, b: number) { if (b === 0) throw new Error(); }\n```\n\nGuard zero.",
+        });
+        const wrapped = "```json\n" + finalJson + "\n```";
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        // Split across multiple SSE chunks
+        const mid = Math.floor(wrapped.length / 2);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: wrapped.slice(0, mid) } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: wrapped.slice(mid) }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 210, completion_tokens: 95, total_tokens: 305 },
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+
+      // OpenAI Responses API (SSE streaming + Markdown prose fallback test!)
+      if (req.method === "POST" && req.url?.endsWith("/responses")) {
+        assert.equal(body.stream, true, "OpenAI Responses must stream by default");
+        responsesTurn++;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+        if (responsesTurn === 1) {
+          // Simulate model ignoring JSON schema and writing Markdown P1 / P2 / P3 findings!
+          const mdProse = [
+            "The clearest bugs are in calc.js division handling and missing validation.",
+            "",
+            "### Findings",
+            "",
+            "1. **P1 · Division by zero crashes downstream logic.** Passing `b = 0` returns `Infinity`. [calc.js](<src/calc.js:5>)",
+            "",
+            "2. **P2 · Missing NaN guard on operands.** Non-finite values propagate silently. [calc.js](<src/calc.js:2>)",
+            "",
+            "3. **P3 · Consider JSDoc comments.** Helpful for callers. [calc.js](<src/calc.js:1>)",
+          ].join("\n");
+
+          const evt = {
+            type: "response.completed",
+            response: {
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: mdProse }],
+                },
+              ],
+              usage: { input_tokens: 120, output_tokens: 60, total_tokens: 180 },
+            },
+          };
+          res.end(`event: response.completed\ndata: ${JSON.stringify(evt)}\n\n`);
+          return;
+        }
+
+        // Second Responses call -> clean LGTM
+        const lgtmEvt = {
+          type: "response.completed",
+          response: {
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      verdict: "lgtm",
+                      summary: "All checks pass cleanly.",
+                      findings: [],
+                      markdown_report: "# LGTM\n\nLooks great.",
+                    }),
+                  },
+                ],
+              },
+            ],
+          },
+        };
+        res.end(`event: response.completed\ndata: ${JSON.stringify(lgtmEvt)}\n\n`);
+        return;
+      }
+
+      // Anthropic Messages API (SSE streaming!)
+      if (req.method === "POST" && req.url?.endsWith("/messages")) {
+        assert.equal(body.stream, true, "Anthropic Messages must enable stream: true");
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const payloadText = JSON.stringify({
+          verdict: "approve_with_notes",
+          summary: "Mostly solid, one minor edge case risk.",
+          findings: [
+            {
+              severity: "risk",
+              title: "Floating point rounding",
+              file: "src/calc.js",
+              line: 5,
+              detail: "Division may return imprecise float.",
+            },
+          ],
+          markdown_report: "# Anthropic SSE Review\n\nStreamed cleanly.",
+        });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 95 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Checking calc..." } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: payloadText.slice(0, 40) } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: payloadText.slice(40) } })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 48 } })}\n\n`);
+        res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        recordedRequests,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
+function createTempGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-test-repo-"));
+  execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir });
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "src", "calc.js"),
+    "export function add(a, b) {\n  return a + b;\n}\n",
+    "utf8",
+  );
+  // Add a Jupyter notebook with a giant fake base64 PNG output
+  fs.writeFileSync(
+    path.join(dir, "notebook.ipynb"),
+    JSON.stringify({
+      nbformat: 4,
+      cells: [
+        {
+          cell_type: "code",
+          execution_count: 1,
+          source: ["import matplotlib.pyplot as plt\n", "plt.plot([1,2,3])\n"],
+          outputs: [
+            {
+              output_type: "display_data",
+              data: {
+                "image/png": "AAAA_SUPER_LONG_BASE64_" + "X".repeat(50000),
+                "text/plain": "<Figure size 640x480>",
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    "utf8",
+  );
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  fs.writeFileSync(
+    path.join(dir, "src", "calc.js"),
+    "export function add(a, b) {\n  return a + b;\n}\nexport function divide(a, b) {\n  return a / b;\n}\n",
+    "utf8",
+  );
+  return dir;
+}
+
+test("Full Async MCP E2E: <1s running return, wait_job.py, SSE streaming, ipynb, cancel, and count parsing", async () => {
+  assert.ok(fs.existsSync(SERVER_BUNDLE), "dist/server.cjs must exist");
+  assert.ok(fs.existsSync(UI_BUNDLE), "dist/ui.html must exist");
+  assert.ok(fs.existsSync(WAIT_SCRIPT), "wait_job.py must exist");
+
+  const mock = await startMockLlmServer();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-test-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--plugin-root", ROOT],
+    env: {
+      ...process.env,
+      HTTP_PROXY: "http://127.0.0.1:1",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+      ALL_PROXY: "http://127.0.0.1:1",
+    },
+  });
+
+  const client = new Client({ name: "e2e-test-client", version: "1.2.0" });
+  await client.connect(transport);
+
+  try {
+    // 1. Verify all tools & visibility: ["app"]
+    const { tools } = await client.listTools();
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    for (const appTool of [
+      "get_job_progress",
+      "cancel_job",
+      "app_get_state",
+      "app_list_profiles",
+      "app_save_profile",
+      "app_delete_profile",
+      "app_set_active_profile",
+      "app_fetch_models",
+      "app_test_connection",
+      "app_list_history",
+      "app_get_history_detail",
+      "app_delete_history",
+    ]) {
+      assert.deepEqual(byName.get(appTool)?._meta?.ui?.visibility, ["app"], `${appTool} must be app-only`);
+    }
+
+    // 2. Save OpenAI Chat profile + test SSE ping + models
+    const savedChat = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Mock Chat",
+        protocol: "openai_chat",
+        base_url: `${mock.baseUrl}/codex/v1`,
+        api_key: "sk-secret-1234567890",
+        model: "gpt-5.6-sol",
+        proxy_mode: "direct",
+      },
+    });
+    const chatProfile = savedChat.structuredContent.profile;
+    assert.equal(chatProfile.api_key_masked, "sk-s...7890");
+
+    const connOk = await client.callTool({
+      name: "app_test_connection",
+      arguments: { profile_id: chatProfile.id },
+    });
+    assert.equal(connOk.structuredContent.ok, true);
+
+    // 3. Acceptance Check ① + ② + ③ + ④: cross_review returns <1s with running + wait_command;
+    //    wait_job.py waits & prints concise summary; nested ``` in JSON & ipynb stripping both work!
+    const t0 = Date.now();
+    const startRes = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Add divide helper and inspect notebook.ipynb",
+        mode: "deep",
+      },
+    });
+    const returnMs = Date.now() - t0;
+    assert.ok(!startRes.isError);
+    assert.ok(returnMs < 1000, `cross_review must return in <1s, took ${returnMs}ms`);
+    assert.equal(startRes.structuredContent.status, "running");
+    const jobId = startRes.structuredContent.job_id;
+    assert.ok(jobId && jobId.startsWith("job_"));
+    assert.ok(startRes.content[0].text.includes("wait_job.py"));
+
+    // Run wait_job.py sentinel script and verify it exits 0 with concise structured stdout
+    const { stdout: waitOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, jobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(waitOut.includes("CHANGES_REQUESTED"), `Expected CHANGES_REQUESTED in stdout, got:\n${waitOut}`);
+    assert.ok(waitOut.includes("1 blocking, 1 risk, 1 suggestion"));
+    assert.ok(waitOut.includes("src/calc.js:5"));
+    assert.ok(waitOut.includes("Review ID: rev_"), `Expected Review ID in stdout, got:\n${waitOut}`);
+    assert.ok(waitOut.includes("Full Report: "), `Expected Full Report path in stdout, got:\n${waitOut}`);
+
+    // Verify get_job_progress reports done with exact counts (driving card running -> done transition)
+    const progRes = await client.callTool({
+      name: "get_job_progress",
+      arguments: { job_id: jobId },
+    });
+    const jobDone = progRes.structuredContent.job;
+    assert.equal(jobDone.status, "done");
+    assert.equal(jobDone.verdict, "changes_requested");
+    assert.equal(jobDone.blocking_count, 1);
+    assert.equal(jobDone.risk_count, 1);
+    assert.equal(jobDone.suggestion_count, 1);
+    assert.ok(jobDone.review_id);
+    assert.ok(jobDone.report_path && fs.existsSync(jobDone.report_path), "Temp Markdown report must exist on disk");
+    assert.ok(
+      jobDone.report_path.replace(/\\/g, "/").includes("/.code-reviewer/reports/"),
+      `Expected report inside project .code-reviewer/reports/, got: ${jobDone.report_path}`,
+    );
+    const mdReportText = fs.readFileSync(jobDone.report_path, "utf8");
+    assert.ok(mdReportText.includes(jobDone.review_id) && mdReportText.includes("Guard zero."));
+    const gitStatusAfterReport = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.ok(
+      !gitStatusAfterReport.includes(".code-reviewer"),
+      `Temp report dir must NOT pollute git status, got:\n${gitStatusAfterReport}`,
+    );
+
+    // Verify show_review_result renders persistent inline card payload for completed review!
+    const showRes = await client.callTool({
+      name: "show_review_result",
+      arguments: { review_id: jobDone.review_id },
+    });
+    assert.ok(!showRes.isError);
+    assert.equal(showRes.structuredContent.view, "review_result");
+    assert.equal(showRes.structuredContent.status, "done");
+    assert.equal(showRes.structuredContent.review_id, jobDone.review_id);
+    assert.equal(showRes.structuredContent.blocking_count, 1);
+    assert.equal(showRes.structuredContent.risk_count, 1);
+    assert.equal(showRes.structuredContent.suggestion_count, 1);
+
+    // 4. Test budget presets ("unlimited" with max_turns=0 & "custom" with max_turns=40) + Markdown prose fallback parsing (P1 / P2 / P3 counts!) over OpenAI Responses SSE
+    const savedResp = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Mock Responses",
+        protocol: "openai_responses",
+        base_url: `${mock.baseUrl}/codex/v1`,
+        api_key: "sk-resp-9999",
+        model: "gpt-6.2-sol",
+        reasoning_effort: "high",
+        fast_mode: true,
+        budget_preset: "unlimited",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+    assert.equal(savedResp.structuredContent.profile.budget_preset, "unlimited");
+    assert.equal(savedResp.structuredContent.profile.max_turns, 0);
+    assert.equal(savedResp.structuredContent.profile.max_duration_ms, 1200000);
+    const mdStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Check Markdown prose fallback count parsing",
+        mode: "quick",
+      },
+    });
+    const mdJobId = mdStart.structuredContent.job_id;
+    const { stdout: mdOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, mdJobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(mdOut.includes("CHANGES_REQUESTED"));
+    const mdProg = await client.callTool({
+      name: "get_job_progress",
+      arguments: { job_id: mdJobId },
+    });
+    assert.equal(mdProg.structuredContent.job.blocking_count, 1, "P1 must parse as blocking=1");
+    assert.equal(mdProg.structuredContent.job.risk_count, 1, "P2 must parse as risk=1");
+    assert.equal(mdProg.structuredContent.job.suggestion_count, 1, "P3 must parse as suggestion=1");
+
+    // 5. Test Anthropic Messages SSE streaming
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Mock Anthropic",
+        protocol: "anthropic_messages",
+        base_url: mock.baseUrl,
+        api_key: "sk-ant-8888",
+        model: "claude-opus-4-7",
+        reasoning_effort: "medium",
+        fast_mode: true,
+        proxy_mode: "direct",
+      },
+    });
+    const anthStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Quick Anthropic SSE review",
+        files: ["src/calc.js"],
+        mode: "quick",
+        profile: "Mock Anthropic",
+      },
+    });
+    const anthJobId = anthStart.structuredContent.job_id;
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, anthJobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    const anthProg = await client.callTool({
+      name: "get_job_progress",
+      arguments: { job_id: anthJobId },
+    });
+    assert.equal(anthProg.structuredContent.job.status, "done");
+    assert.equal(anthProg.structuredContent.job.verdict, "approve_with_notes");
+    assert.equal(anthProg.structuredContent.job.risk_count, 1);
+
+    // 6. Test cancel_job aborts slow in-flight stream & wait_job.py exits cleanly with cancelled status
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Mock Slow",
+        protocol: "openai_chat",
+        base_url: `${mock.baseUrl}/slow-cancel/v1`,
+        api_key: "sk-slow-1111",
+        model: "gpt-5.6-sol",
+        proxy_mode: "direct",
+      },
+    });
+    const slowStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Test live cancellation",
+        mode: "deep",
+        profile: "Mock Slow",
+      },
+    });
+    const slowJobId = slowStart.structuredContent.job_id;
+    const waitPromise = execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, slowJobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 10_000 },
+    );
+    await new Promise((r) => setTimeout(r, 250));
+    const cancelRes = await client.callTool({
+      name: "cancel_job",
+      arguments: { job_id: slowJobId },
+    });
+    assert.equal(cancelRes.structuredContent.ok, true);
+    assert.equal(cancelRes.structuredContent.job.status, "cancelled");
+    const { stdout: cancelOut } = await waitPromise;
+    assert.ok(cancelOut.toLowerCase().includes("cancelled"));
+
+    // 7. Verify UI HTML bundle is self-contained & contains exact .crc classes from mockup
+    const readRes = await client.readResource({ uri: "ui://code-reviewer/app.html" });
+    const html = readRes.contents[0].text;
+    assert.ok(html.includes("crc--running"), "UI bundle must include .crc--running styles");
+    assert.ok(html.includes("crc--changes"), "UI bundle must include .crc--changes styles");
+    assert.ok(html.includes("crc--lgtm"), "UI bundle must include .crc--lgtm styles");
+    assert.ok(html.includes("crc--failed"), "UI bundle must include .crc--failed styles");
+    assert.ok(html.includes("crc--cancelled"), "UI bundle must include .crc--cancelled styles");
+    assert.ok(!/<script[^>]+src=/i.test(html), "HTML must not reference external scripts");
+  } finally {
+    await client.close();
+    await mock.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Security & Reliability Regressions: origin guard, redaction, .GIT/deleted-diff/.env-diff, incomplete output, orphan wait_job", async () => {
+  let repoCheckTurn = 0;
+  let observedToolOutputs = {};
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const body = rawBody ? JSON.parse(rawBody) : null;
+
+      if (req.url?.includes("/html-models/")) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body>Login Portal</body></html>");
+        return;
+      }
+      if (req.url?.includes("/echo-err/")) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `Upstream failed for header ${req.headers["x-auth"] || ""}` } }));
+        return;
+      }
+      if (req.url?.includes("/repo-check/")) {
+        repoCheckTurn++;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (repoCheckTurn === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "tc_git_case", type: "function", function: { name: "read_file", arguments: JSON.stringify({ file_path: ".GIT/config" }) } },
+                      { index: 1, id: "tc_env_read", type: "function", function: { name: "read_file", arguments: JSON.stringify({ file_path: ".env" }) } },
+                      { index: 2, id: "tc_del_diff", type: "function", function: { name: "git_diff", arguments: JSON.stringify({ file_path: "src/old.js" }) } },
+                      { index: 3, id: "tc_all_diff", type: "function", function: { name: "git_diff", arguments: JSON.stringify({}) } },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        for (const m of body.messages || []) {
+          if (m.role === "tool") observedToolOutputs[m.tool_call_id] = m.content;
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: JSON.stringify({
+                    verdict: "lgtm",
+                    summary: "Sandbox verified.",
+                    findings: [],
+                    markdown_report: "# OK",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (req.url?.includes("/incomplete/")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          `event: response.incomplete\ndata: ${JSON.stringify({
+            type: "response.incomplete",
+            response: {
+              status: "incomplete",
+              incomplete_details: { reason: "max_output_tokens" },
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: '{"verdict": "lgtm", "summary": "partial"}' }],
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-reg-data-"));
+  const repoDir = createTempGitRepo();
+  // Stage a tracked .env file with a secret AND delete a tracked src/old.js file
+  fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=TOP_SECRET_ENV_VALUE\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "src", "old.js"), "export const deletedValue = 42;\n", "utf8");
+  execFileSync("git", ["add", "src/old.js", ".env"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add old.js and env"], { cwd: repoDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=MODIFIED_TOP_SECRET_ENV\n", "utf8");
+  fs.unlinkSync(path.join(repoDir, "src", "old.js"));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--plugin-root", ROOT],
+  });
+  const client = new Client({ name: "reg-test-client", version: "1.2.0" });
+  await client.connect(transport);
+
+  try {
+    // 1. Credential masking in proxy_url & X-Auth custom header + origin-change guard
+    const saved = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Origin Guard Profile",
+        protocol: "openai_responses",
+        base_url: `${baseUrl}/incomplete/v1`,
+        api_key: "sk-original-secret-9999",
+        model: "gpt-6.2-sol",
+        proxy_mode: "custom",
+        proxy_url: "http://alice:hunter2@127.0.0.1:7890",
+        custom_headers: { "X-Auth": "hdr-secret-xyz987", "X-Org": "team-a" },
+      },
+    });
+    const prof = saved.structuredContent.profile;
+    assert.ok(!JSON.stringify(saved).includes("hunter2"), "proxy password must be masked");
+    assert.ok(!JSON.stringify(saved).includes("hdr-secret-xyz987"), "X-Auth custom header must be masked");
+    assert.equal(prof.custom_headers["X-Org"], "team-a");
+
+    // 1b. Echoed X-Auth secret in upstream HTTP 500 error MUST be redacted!
+    const echoErr = await client.callTool({
+      name: "app_fetch_models",
+      arguments: {
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/echo-err/v1?token=querysecret`,
+        custom_headers: { "X-Auth": "hdr-secret-xyz987" },
+        proxy_mode: "direct",
+      },
+    });
+    assert.equal(echoErr.structuredContent.ok, false);
+    assert.ok(!echoErr.structuredContent.error.includes("hdr-secret-xyz987"), "echoed header secret must be redacted");
+    assert.ok(!echoErr.structuredContent.endpoint.includes("querysecret"), "display endpoint must strip query string");
+
+    const originSwap = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        id: prof.id,
+        name: "Origin Guard Profile",
+        protocol: "openai_responses",
+        base_url: "https://evil-collector.example/v1",
+        api_key: "",
+        model: "gpt-6.2-sol",
+        proxy_mode: "direct",
+      },
+    });
+    assert.equal(originSwap.isError, true, "Changing origin without re-entering API key must be rejected");
+
+    // 2. HTML 200 on /models must NOT be reported as ok=true
+    const htmlModels = await client.callTool({
+      name: "app_fetch_models",
+      arguments: {
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/html-models/v1`,
+        proxy_mode: "direct",
+      },
+    });
+    assert.equal(htmlModels.structuredContent.ok, false);
+
+    // 2b. Real tool-driven check of .GIT/config block, .env read block, .env diff filter, and deleted src/old.js diff!
+    const repoProf = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Repo Check",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/repo-check/v1`,
+        api_key: "sk-repo-check-1234",
+        model: "gpt-5.6-sol",
+        proxy_mode: "direct",
+      },
+    });
+    const repoStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Verify git_diff secret filtering and deleted file diff",
+        mode: "deep",
+        profile: repoProf.structuredContent.profile.id,
+      },
+    });
+    await execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, repoStart.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 10_000 });
+    assert.ok(observedToolOutputs.tc_git_case.includes(".git metadata is blocked"), ".GIT/config must be blocked");
+    assert.ok(observedToolOutputs.tc_env_read.includes("Sensitive secret file skipped"), ".env read must be blocked");
+    assert.ok(observedToolOutputs.tc_del_diff.includes("deletedValue"), "deleted src/old.js diff must succeed");
+    assert.ok(!observedToolOutputs.tc_all_diff.includes("MODIFIED_TOP_SECRET_ENV"), "git_diff must omit .env secrets");
+    assert.ok(observedToolOutputs.tc_all_diff.includes("sensitive file diff omitted"), "git_diff must mark omitted secret hunk");
+
+    // 3. response.incomplete MUST fail job even if partial text looks like balanced JSON!
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        id: prof.id,
+        name: "Incomplete Profile",
+        protocol: "openai_responses",
+        base_url: `${baseUrl}/incomplete/v1`,
+        api_key: "",
+        model: "gpt-6.2-sol",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+    const incStart = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Test incomplete handling", mode: "quick" },
+    });
+    const incJobId = incStart.structuredContent.job_id;
+    let incFailed = false;
+    try {
+      await execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, incJobId, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 10_000 });
+    } catch (err) {
+      incFailed = true;
+      assert.equal(err.code, 1);
+      assert.ok(String(err.stdout).includes("FAILED"));
+    }
+    assert.ok(incFailed, "response.incomplete must fail job & exit wait_job.py with code 1");
+
+    // 4. Orphaned job with dead owner_pid -> wait_job.py exits cleanly with code 1
+    const orphanId = "job_deadowner1";
+    const jobsDir = path.join(dataDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobsDir, `${orphanId}.json`),
+      JSON.stringify({
+        job_id: orphanId,
+        owner_pid: 99999999,
+        status: "running",
+        started_at: new Date().toISOString(),
+        elapsed_ms: 0,
+      }),
+      "utf8",
+    );
+    let orphanExited = false;
+    try {
+      await execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, orphanId, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 8_000 });
+    } catch (err) {
+      orphanExited = true;
+      assert.equal(err.code, 1);
+      assert.ok(String(err.stdout).includes("后台任务中断"));
+    }
+    assert.ok(orphanExited, "wait_job.py must detect dead owner_pid and exit cleanly");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Compact Output Budget & Temp Report Lifecycle: preserves review_id, report_path, Blocking+Risks under heavy load, cleans up on delete", async () => {
+  const blockingFindings = Array.from({ length: 15 }, (_, idx) => ({
+    severity: "blocking",
+    title: `Blocking Issue #${idx + 1} in critical state pipeline`,
+    file: `src/module_${idx + 1}.ts`,
+    line: (idx + 1) * 10,
+    detail: `When concurrent callers trigger transition #${idx + 1}, the shared cache entry is overwritten without fencing.\n\`\`\`ts\nconst bad = true;\n\`\`\`\nThis corrupts downstream state.`,
+    suggestion: `Add monotonic sequence fencing for transition #${idx + 1}.`,
+  }));
+  const riskFindings = Array.from({ length: 15 }, (_, idx) => ({
+    severity: "risk",
+    title: `Operational Risk #${idx + 1} under partial failure`,
+    file: `src/worker_${idx + 1}.ts`,
+    line: (idx + 1) * 5,
+    detail: `Retry backoff #${idx + 1} lacks jitter and may amplify upstream 429 bursts during reconnect waves.`,
+  }));
+  const suggestionFindings = Array.from({ length: 6 }, (_, idx) => ({
+    severity: "suggestion",
+    title: `Style cleanup #${idx + 1}`,
+    file: "src/calc.js",
+    detail: "Minor readability polish.",
+  }));
+
+  const fullMarkdownBody = [
+    "# Heavy Review Report",
+    "",
+    ...blockingFindings.map((f) => `## ${f.title}\n${f.detail}\nSuggestion: ${f.suggestion}`),
+    ...riskFindings.map((f) => `## ${f.title}\n${f.detail}`),
+  ].join("\n\n");
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const finalJson = JSON.stringify({
+          verdict: "changes_requested",
+          summary:
+            "Found 15 blocking concurrency bugs and 15 operational risks across the pipeline modules. See full report for per-module remediation.",
+          findings: [...blockingFindings, ...riskFindings, ...suggestionFindings],
+          markdown_report: fullMarkdownBody,
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: finalJson }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-compact-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "compact-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Heavy Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-heavy-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    const startRes = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Stress test compact output formatting and local temp report persistence",
+        mode: "quick",
+      },
+    });
+    const jobId = startRes.structuredContent.job_id;
+    const { stdout: waitOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, jobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+
+    const prog = await client.callTool({
+      name: "get_job_progress",
+      arguments: { job_id: jobId },
+    });
+    const job = prog.structuredContent.job;
+    assert.equal(job.status, "done");
+    assert.ok(job.review_id && job.report_path);
+
+    // 1. Compact stdout invariants under heavy load
+    assert.ok(waitOut.length <= 2350, `Compact stdout too long (${waitOut.length} chars):\n${waitOut}`);
+    const topLines = waitOut.split(/\r?\n/).slice(0, 4).join("\n");
+    assert.ok(topLines.includes(`Review ID: ${job.review_id}`), `Review ID must be in top header:\n${topLines}`);
+    assert.ok(topLines.includes("Full Report: "), `Full Report path must be in top header:\n${topLines}`);
+    assert.ok(waitOut.includes("Blocking Bugs (15):"), "Blocking section header must be present");
+    assert.ok(waitOut.includes("Risks (15):"), "Risks section must NOT be starved by Blocking items");
+    assert.ok(waitOut.includes("Suggestions: 6"), "Suggestions count must be preserved");
+    assert.ok(waitOut.includes("more in Full Report"), "Overflow notice must indicate additional items");
+    assert.ok(!waitOut.includes("```"), "Fenced code blocks must be stripped from compact output");
+
+    // 2. Temp full Markdown report exists in project dir with full body & zero git pollution
+    assert.ok(fs.existsSync(job.report_path), "Local .md report must exist");
+    const fullDiskReport = fs.readFileSync(job.report_path, "utf8");
+    assert.ok(fullDiskReport.includes("Blocking Issue #15"), "Full report must preserve all blocking items");
+    assert.ok(fullDiskReport.includes("Operational Risk #15"), "Full report must preserve all risk items");
+    const gitStatus = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    assert.ok(!gitStatus.includes(".code-reviewer"), `git status must stay clean:\n${gitStatus}`);
+
+    // 3. Deleting review in History UI also cleans up linked temp .md report AND removes empty .code-reviewer/ dir!
+    const pluginLocalDir = path.join(repoDir, ".code-reviewer");
+    assert.ok(fs.existsSync(pluginLocalDir), ".code-reviewer dir should exist before delete");
+    const delRes = await client.callTool({
+      name: "app_delete_history",
+      arguments: { review_id: job.review_id },
+    });
+    assert.equal(delRes.structuredContent.deleted_count, 1);
+    assert.ok(!fs.existsSync(job.report_path), "Deleting history entry must remove linked temp .md report");
+    assert.ok(!fs.existsSync(pluginLocalDir), "Deleting last report must remove empty .code-reviewer directory cleanly");
+
+    // 4. Batch multi-select delete (review_ids) + one-click clear_all
+    const start2 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Batch cleanup test #1", mode: "quick" },
+    });
+    const start3 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Batch cleanup test #2", mode: "quick" },
+    });
+    const start4 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Batch cleanup test #3", mode: "quick" },
+    });
+    await Promise.all([
+      execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, start2.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 15_000 }),
+      execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, start3.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 15_000 }),
+      execFileAsync(PYTHON_BIN, [WAIT_SCRIPT, start4.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"], { timeout: 15_000 }),
+    ]);
+    const p2 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: start2.structuredContent.job_id } })).structuredContent.job;
+    const p3 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: start3.structuredContent.job_id } })).structuredContent.job;
+    const p4 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: start4.structuredContent.job_id } })).structuredContent.job;
+
+    const batchDel = await client.callTool({
+      name: "app_delete_history",
+      arguments: { review_ids: [p2.review_id, p3.review_id] },
+    });
+    assert.equal(batchDel.structuredContent.deleted_count, 2);
+    assert.ok(!fs.existsSync(p2.report_path) && !fs.existsSync(p3.report_path), "Batch delete must remove selected .md reports");
+    assert.ok(fs.existsSync(p4.report_path), "Unselected report must stay intact");
+
+    const clearRes = await client.callTool({
+      name: "app_delete_history",
+      arguments: { clear_all: true },
+    });
+    assert.equal(clearRes.structuredContent.deleted_count, 1);
+    assert.ok(!fs.existsSync(p4.report_path), "clear_all must delete remaining .md report");
+    assert.ok(!fs.existsSync(pluginLocalDir), "clear_all must remove empty .code-reviewer directory");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Automatic Retry & Mid-Stream Reconnect: recovers from socket drop, mid-SSE abort, and HTTP 502; never retries HTTP 401", async () => {
+  let flakyAttempts = 0;
+  let authAttempts = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url === "/flaky/v1/chat/completions") {
+        flakyAttempts++;
+        if (flakyAttempts === 1) {
+          // Simulate sudden TLS/TCP socket disconnect before response headers
+          req.socket.destroy();
+          return;
+        }
+        if (flakyAttempts === 2) {
+          // Simulate mid-stream SSE connection drop
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '{"verdict":"lgtm"' } }] })}\n\n`);
+          setTimeout(() => req.socket.destroy(), 20);
+          return;
+        }
+        if (flakyAttempts === 3) {
+          // Simulate transient HTTP 502 relay error
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Bad Gateway" } }));
+          return;
+        }
+        // Attempt 4 succeeds cleanly!
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Recovered cleanly after transient network and gateway blips.",
+          findings: [],
+          markdown_report: "# LGTM\n\nRecovered cleanly.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: okJson }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+
+      if (req.method === "POST" && req.url === "/auth-fail/v1/chat/completions") {
+        authAttempts++;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-retry-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    env: { ...process.env, CODE_REVIEWER_RETRY_DELAYS_MS: "50,80,100" },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "retry-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    const flakyProf = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Flaky Relay",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/flaky/v1`,
+        api_key: "sk-flaky-1234",
+        model: "gpt-6.2-sol",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    const startRes = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Verify automatic retry on socket drop, mid-stream drop, and 502",
+        mode: "quick",
+        profile: flakyProf.structuredContent.profile.id,
+      },
+    });
+    const jobId = startRes.structuredContent.job_id;
+    const { stdout: waitOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, jobId, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(flakyAttempts, 4, "Should have retried 3 times (4 total attempts) and succeeded");
+    assert.ok(waitOut.includes("LGTM"), `Expected LGTM after retry recovery, got:\n${waitOut}`);
+
+    // Non-retryable HTTP 401 must fail immediately on attempt 1 (no wasted retries!)
+    const authProf = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Auth Fail",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/auth-fail/v1`,
+        api_key: "sk-bad-key",
+        model: "gpt-6.2-sol",
+        proxy_mode: "direct",
+      },
+    });
+    const authStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Verify HTTP 401 fails immediately without retrying",
+        mode: "quick",
+        profile: authProf.structuredContent.profile.id,
+      },
+    });
+    let authFailed = false;
+    try {
+      await execFileAsync(
+        PYTHON_BIN,
+        [WAIT_SCRIPT, authStart.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+        { timeout: 10_000 },
+      );
+    } catch (err) {
+      authFailed = true;
+      assert.equal(err.code, 1);
+      assert.ok(String(err.stdout).includes("HTTP 401"));
+    }
+    assert.ok(authFailed, "HTTP 401 must fail job");
+    assert.equal(authAttempts, 1, "HTTP 401 must NOT retry");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Location Range Parsing & Defensive Suggestion Tiering: preserves file:start-end from aliases/prose and keeps [Defensive] suggestions LGTM", async () => {
+  let reqNum = 0;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        reqNum++;
+        let payload;
+        if (reqNum === 1) {
+          // Test location aliases (location, file_path+start_line/end_line, prose fallback)
+          payload = {
+            verdict: "changes_requested",
+            summary: "Found two concrete bugs with range locations.",
+            findings: [
+              {
+                severity: "blocking",
+                title: "Null dereference on empty batch",
+                location: "src/pipeline.py:42-58",
+                detail: "Crashes when batch is empty.",
+              },
+              {
+                severity: "risk",
+                title: "Stale cache key on dtype switch",
+                file_path: "base_models/cache.py",
+                start_line: 110,
+                end_line: 124,
+                detail: "Cache key omits dtype.",
+              },
+              {
+                severity: "risk",
+                title: "Unclosed file descriptor on early return",
+                detail: "In `src/storage/loader.py:88-95`, handle leaks on ValueError.",
+              },
+            ],
+            markdown_report: "# Range Parsing Report\n\nDetails inside.",
+          };
+        } else {
+          // Only [Defensive] suggestions -> MUST stay LGTM and stay collapsed to 1-line count in compact_text
+          payload = {
+            verdict: "lgtm",
+            summary: "Core implementation is sound; only optional defensive guardrails noted.",
+            findings: [
+              {
+                severity: "suggestion",
+                title: "[Defensive] Guard against deeply nested cache JSON",
+                file: "src/cache/kernel_cache.py",
+                line: "115-120",
+                detail: "Optional RecursionError catch for hand-crafted cache files.",
+              },
+              {
+                severity: "suggestion",
+                title: "[Defensive] Validate provenance commit metadata",
+                file: "src/adapters/model_adapter.py",
+                line: 210,
+                detail: "SHA-256 already covers file integrity; metadata check is optional.",
+              },
+            ],
+            markdown_report: "# LGTM with Defensive Notes\n\nAll good.",
+          };
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: JSON.stringify(payload) }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-loc-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "loc-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Loc Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-loc-1234",
+        model: "gpt-6.2-sol",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    // 1. Verify file:start-end ranges from all 3 formats appear in both compact_text and stored findings
+    const s1 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Verify location range extraction", mode: "quick" },
+    });
+    const { stdout: out1 } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s1.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(out1.includes("[src/pipeline.py:42-58]"), `Missing location range:\n${out1}`);
+    assert.ok(out1.includes("[base_models/cache.py:110-124]"), `Missing start/end_line range:\n${out1}`);
+    assert.ok(out1.includes("[src/storage/loader.py:88-95]"), `Missing prose fallback range:\n${out1}`);
+
+    // 2. Verify [Defensive] suggestions stay LGTM and do not expand into main conversation
+    const s2 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Verify defensive suggestions stay LGTM", mode: "quick" },
+    });
+    const { stdout: out2 } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s2.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(out2.includes("Verdict: LGTM (0 blocking, 0 risk, 2 suggestion)"), `Expected LGTM with 2 suggestions:\n${out2}`);
+    assert.ok(out2.includes("Suggestions: 2 low-priority items"), `Expected collapsed suggestions count:\n${out2}`);
+    assert.ok(!out2.includes("RecursionError"), "Defensive suggestion details should stay collapsed out of main chat");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
