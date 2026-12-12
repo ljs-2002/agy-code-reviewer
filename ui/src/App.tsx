@@ -50,7 +50,7 @@ export default function App() {
       return;
     }
 
-    const app = new McpApp({ name: "Code Reviewer", version: "1.2.5" }, {});
+    const app = new McpApp({ name: "Code Reviewer", version: "1.3.0" }, {});
 
     // Handlers must be registered before connect().
     app.ontoolinput = (params) => {
@@ -62,6 +62,7 @@ export default function App() {
             repo_path: a.repo_path,
             intent: a.intent,
             mode: typeof a.mode === "string" ? a.mode : undefined,
+            review_type: typeof a.review_type === "string" ? a.review_type : undefined,
             focus: typeof a.focus === "string" ? a.focus : undefined,
             profile: typeof a.profile === "string" ? a.profile : undefined,
           },

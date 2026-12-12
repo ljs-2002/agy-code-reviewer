@@ -1,13 +1,14 @@
 # Code Reviewer Trigger & Usage Rules
 
-1. **Explicit Invocation Only**: Call the `cross_review` MCP tool **only** when the user explicitly asks for an external model code review or independent cross-check (for example: "用外部模型帮我核查一下", "做一次交叉审查", "run a cross review").
+1. **Explicit Invocation Only**: Call the `cross_review` MCP tool **only** when the user explicitly asks an external model to review code, review a design/implementation plan, or propose technical/optimization advice (for example: "用外部模型帮我核查一下", "做一次交叉审查", "让外部模型审查一下这个方案", "让外部模型给点优化建议", "run a cross review").
 2. **No Automatic Reviews**: **Never** automatically call `cross_review` during normal coding, refactoring, debugging, or after completing routine edits unless the user explicitly requested it in that turn.
 3. **Strict Pass-by-Reference (Zero Context Bloat)**:
    - Pass only minimal metadata to `cross_review`:
      - `repo_path`: absolute path to the repository root
-     - `intent`: 1-2 concise sentences summarizing what the changes aim to do
-     - Optional `focus`: specific risk areas or invariants to prioritize
-     - Optional `files`: relative file paths to focus on
+     - `intent`: 1-2 concise sentences summarizing the change intent, plan to review, or advisory goal
+     - Optional `review_type`: `"code"` (default, code/diff bug & risk review), `"plan"` (review a design/architecture/implementation plan against the real codebase), or `"advice"` (propose prioritized optimization, algorithm, or refactoring recommendations grounded in the codebase)
+     - Optional `focus`: specific risk areas, metrics, or constraints to prioritize
+     - Optional `files`: relative file paths (code files or design/plan docs) to focus on
      - Optional `git_ref`: commit range or ref if reviewing historical commits
      - Optional `mode`: `"deep"` (default, multi-turn read-only inspection) or `"quick"` (single-turn fast check)
      - Optional `profile`: profile name or ID if the user requests a specific configured model/provider
@@ -24,5 +25,5 @@
      - **No concrete realistic trigger**: hypothetical misuse of trusted internal callers, pathological inputs on self-generated internal files, or speculative future scenarios;
      - **Mismatched threat model or scale**: importing untrusted-web/multi-tenant security paranoia, exotic environment assumptions, or extra audit completeness beyond the project's actual trust boundary and contract;
      - **Redundant or out-of-scope hardening**: layering secondary checks over already-strong invariants/verifications, broad `try/except` wrappers that mask errors over fail-fast behavior, or blaming upstream library native behavior outside the change.
-   - Focus your report and proposed fixes strictly on **verified, real bugs and high-signal risks** (always citing their `file:line`). Do not blindly add defensive boilerplate; if over-defensive items were filtered out, briefly note it in 1 line (e.g., "已默认忽略 N 条过度防御性建议，可在完整报告中查看").
+   - Focus your report and proposed fixes strictly on **verified, real bugs, high-signal risks, and (for `plan`/`advice` modes) constructive design/optimization recommendations** (always citing their `file:line`). Do not blindly add defensive boilerplate; if over-defensive items were filtered out, briefly note it in 1 line (e.g., "已默认忽略 N 条过度防御性建议，可在完整报告中查看").
 6. **Configuration & Secrets**: Never ask the user to paste API keys into chat. If no review profile is configured or the user wants to manage profiles, models, proxies, or full reports, guide them to open the **Code Reviewer** UI (via `open_code_reviewer`, the sidebar entry, or the side-pane `+` menu).

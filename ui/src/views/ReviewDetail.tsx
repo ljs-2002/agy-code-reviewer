@@ -13,7 +13,7 @@ import {
   useToast,
 } from "../components/primitives";
 import { Icon } from "../icons";
-import { SEVERITY_META, VERDICT_META, protocolMeta } from "../lib/meta";
+import { REVIEW_TYPE_META, SEVERITY_META, VERDICT_META, protocolMeta } from "../lib/meta";
 
 type DetailTab = "findings" | "report" | "trace";
 
@@ -31,6 +31,13 @@ export function ReviewDetail({
   const toast = useToast();
   const [tab, setTab] = useState<DetailTab>(record.findings.length ? "findings" : "report");
   const v = VERDICT_META[record.verdict];
+  const rType = REVIEW_TYPE_META[record.review_type ?? "code"];
+  const verdictText =
+    record.review_type === "advice" &&
+    record.verdict !== "changes_requested" &&
+    record.suggestion_count > 0
+      ? "建议已生成"
+      : v.label;
 
   const grouped = useMemo(() => {
     const order: FindingSeverity[] = ["blocking", "risk", "suggestion"];
@@ -87,7 +94,7 @@ export function ReviewDetail({
       <div className={`verdict-hero tone-${v.tone}`}>
         <div className="verdict-line">
           <Icon name={v.icon} size={18} className="verdict-icon" />
-          <span className="verdict-label">{v.label}</span>
+          <span className="verdict-label">{verdictText}</span>
           <div className="verdict-counts">
             <Count n={record.blocking_count} label="阻塞" tone="danger" />
             <Count n={record.risk_count} label="风险" tone="warning" />
@@ -99,7 +106,7 @@ export function ReviewDetail({
       )}
 
       <div className="intent-block">
-        <div className="intent-label">修改意图</div>
+        <div className="intent-label">{rType.intentLabel}</div>
         <div className="intent-text">{record.intent}</div>
         {record.focus && (
           <div className="intent-focus">
@@ -113,7 +120,11 @@ export function ReviewDetail({
         <Meta icon="folder" label="仓库" value={record.repo_path} mono />
         <Meta icon="server" label="配置档" value={`${record.profile_name} · ${protocolMeta(record.protocol).short}`} />
         <Meta icon="sparkle" label="模型" value={record.model} mono />
-        <Meta icon="layers" label="模式" value={`${record.mode === "deep" ? "Deep" : "Quick"} · ${record.turns} 轮`} />
+        <Meta
+          icon="layers"
+          label="模式"
+          value={`${rType.label} · ${record.mode === "deep" ? "Deep" : "Quick"} ${record.turns} 轮`}
+        />
         <Meta icon="timer" label="耗时" value={formatDuration(record.duration_ms)} />
         <Meta
           icon="terminal"

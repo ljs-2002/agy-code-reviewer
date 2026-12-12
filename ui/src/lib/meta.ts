@@ -4,6 +4,7 @@ import type {
   FindingSeverity,
   ProxyMode,
   ReasoningEffort,
+  ReviewType,
   ReviewVerdict,
 } from "../../../shared/types";
 import type { IconName } from "../icons";
@@ -129,4 +130,28 @@ export const SEVERITY_META: Record<
   blocking: { label: "阻塞", tone: "danger", icon: "circleX" },
   risk: { label: "风险", tone: "warning", icon: "alert" },
   suggestion: { label: "建议", tone: "info", icon: "info" },
+};
+
+export const REVIEW_TYPE_META: Record<
+  ReviewType,
+  { label: string; short: string; cardTitle: string; intentLabel: string }
+> = {
+  code: {
+    label: "代码审查",
+    short: "代码",
+    cardTitle: "Cross Review",
+    intentLabel: "修改意图",
+  },
+  plan: {
+    label: "方案审查",
+    short: "方案",
+    cardTitle: "Plan Review",
+    intentLabel: "待审方案",
+  },
+  advice: {
+    label: "技术建议",
+    short: "建议",
+    cardTitle: "Tech Advice",
+    intentLabel: "目标 / 咨询问题",
+  },
 };

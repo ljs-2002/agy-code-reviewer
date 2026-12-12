@@ -1339,3 +1339,153 @@ test("Location Range Parsing & Defensive Suggestion Tiering: preserves file:star
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Plan & Advice Modes + Robust Detail Parser: expands recommendations in compact_text and preserves multi-line Markdown & JSON synonym details", async () => {
+  let reqNum = 0;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        reqNum++;
+        let content;
+        if (reqNum === 1) {
+          // Advice mode returning JSON with synonym keys (recommendations, rationale, proposal, location)
+          content = JSON.stringify({
+            verdict: "approve_with_notes",
+            summary: "Two high-leverage algorithmic optimizations identified in calc.js.",
+            recommendations: [
+              {
+                title: "Vectorize batch division loop",
+                location: "src/calc.js:4-6",
+                rationale: "Scalar per-element division incurs repeated overhead inside hot loops.",
+                proposal: "Process batches in typed Float64Array chunks for 3x throughput.",
+              },
+              {
+                title: "Pre-normalize denominator sign",
+                file_path: "src/calc.js",
+                line: 5,
+                explanation: "Checking b === 0 once outside the inner loop avoids repeated branches.",
+                recommendation: "Hoist invariant check above caller loop.",
+              },
+            ],
+            markdown_report: "## Optimization Proposals\n\nVectorize batch division and hoist invariant checks.",
+          });
+        } else {
+          // Plan mode returning multi-line Markdown with blank lines, indented sub-bullets, and ### item headings!
+          content = [
+            "Plan is mostly solid with one design risk and one strong simplification.",
+            "",
+            "## Risks",
+            "",
+            "1. **Shared mutable cache across workers** (`src/calc.js:1-6`)",
+            "",
+            "   - Root cause: Workers share a module-level map without isolation.",
+            "   - Suggestion: Pass an explicit cache instance per worker.",
+            "",
+            "## Suggestions",
+            "",
+            "### 1. Collapse two-stage pipeline into single streaming pass (`src/calc.js:4-6`)",
+            "",
+            "Buffering intermediate arrays doubles peak memory usage during large runs.",
+            "",
+            "**Recommendation:** Stream records directly into the reducer.",
+          ].join("\n");
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-adv-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "advice-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Advice Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-adv-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    // 1. Advice mode: recommendations MUST expand in compact_text with detail & proposal intact!
+    const advStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Propose throughput optimizations for calc.js",
+        mode: "quick",
+        review_type: "advice",
+      },
+    });
+    assert.equal(advStart.structuredContent.review_type, "advice");
+    const { stdout: advOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, advStart.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(advOut.includes("type=advice"), `Expected type=advice in header:\n${advOut}`);
+    assert.ok(advOut.includes("Recommendations (2):"), `Advice mode must expand Recommendations:\n${advOut}`);
+    assert.ok(advOut.includes("[src/calc.js:4-6]"), `Missing location in advice output:\n${advOut}`);
+    assert.ok(advOut.includes("Float64Array"), `Concrete recommendation action must appear in compact_text:\n${advOut}`);
+
+    // 2. Plan mode: multi-line Markdown with blank lines, sub-bullets, and ### headings MUST preserve detail & suggestion!
+    const planStart = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Review two-stage worker architecture plan",
+        mode: "quick",
+        review_type: "plan",
+      },
+    });
+    const { stdout: planOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, planStart.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(planOut.includes("type=plan"), `Expected type=plan in header:\n${planOut}`);
+    assert.ok(planOut.includes("Design Suggestions (1):"), `Plan mode must expand Design Suggestions:\n${planOut}`);
+    assert.ok(planOut.includes("module-level map"), `Multi-line sub-bullet detail must NOT be truncated:\n${planOut}`);
+    assert.ok(planOut.includes("peak memory usage"), `### heading finding body must NOT be truncated:\n${planOut}`);
+
+    const planProg = (await client.callTool({ name: "get_job_progress", arguments: { job_id: planStart.structuredContent.job_id } })).structuredContent.job;
+    const planDetail = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: planProg.review_id } })).structuredContent.record;
+    assert.equal(planDetail.review_type, "plan");
+    assert.equal(planDetail.findings.length, 2);
+    assert.ok(planDetail.findings[0].detail.includes("module-level map"), "Stored finding 0 must keep full detail");
+    assert.ok(planDetail.findings[0].suggestion?.includes("explicit cache instance"), "Stored finding 0 must extract suggestion");
+    assert.ok(planDetail.findings[1].detail.includes("peak memory usage"), "Stored finding 1 must keep full detail");
+    assert.ok(planDetail.findings[1].suggestion?.includes("Stream records"), "Stored finding 1 must extract recommendation");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

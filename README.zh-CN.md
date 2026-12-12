@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.2.5-10b981?style=flat-square" alt="Version 1.2.5" />
+    <img src="https://img.shields.io/badge/version-1.3.0-10b981?style=flat-square" alt="Version 1.3.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -34,6 +34,10 @@
 ## 核心特性
 
 - **严格传引用（零主对话上下文膨胀）**：源码与 diff 全程留在 MCP Server 内部处理；主对话只拿精简结论、`[file:line]` 问题清单、`Review ID` 以及按需读取的本地完整报告路径。
+- **三种任务类型（代码审查 / 方案审查 / 技术建议）**：
+  - `code` *（默认）*：代码 / diff 的 Bug 与风险核查。
+  - `plan`：对照真实代码库审查架构方案、设计文档或重构计划。
+  - `advice`：面向算法优化、性能调优或重构思路提出带精确 `[file:line]` 的可执行建议，并直接展开返回给主对话。
 - **Deep / Quick 双审查模式**：
   - `deep` *（默认）*：MCP 内置多轮只读 Mini-Agent，配备 4 个仓库沙箱工具（`git_diff`、`read_file`、`grep_search`、`list_files`），支持单轮并行工具批处理、重复调用防循环与独立最终汇总轮。
   - `quick`：单轮快速核查当前 diff 与目标文件。
@@ -90,7 +94,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.2.5.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.3.0.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -117,7 +121,9 @@ npm run build
 
 | 使用场景 | 对话示例 |
 | :--- | :--- |
-| **深度交叉审查** *（默认）* | `"用外部模型帮我核查一下当前改动"` / `"做一次交叉审查"` |
+| **深度代码审查** *（默认）* | `"用外部模型帮我核查一下当前改动"` / `"做一次交叉审查"` |
+| **方案 / 架构审查** | `"让外部模型对照现有代码审查一下这个重构方案"` |
+| **优化 / 技术建议** | `"让外部模型读一下训练模块，提出具体的算法/性能优化建议"` |
 | **指定审查重点** | `"做一次交叉审查，重点看并发竞争、错误路径和边界条件"` |
 | **指定文件范围** | `"用外部模型交叉审查 src/auth/session.ts 和 src/api/client.ts"` |
 | **审查历史提交区间** | `"用外部模型对 HEAD~2..HEAD 做一次交叉审查"` |
@@ -150,7 +156,7 @@ npm test            # 运行全部 5 组异步 MCP E2E 与安全回归测试
 npm run pack        # 构建、同步并打包 release/code-reviewer-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v1.2.5 && git push origin v1.2.5`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+推送版本标签（例如 `git tag v1.3.0 && git push origin v1.3.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 前后端接口契约详见 [UI_CONTRACT.md](UI_CONTRACT.md)。
 

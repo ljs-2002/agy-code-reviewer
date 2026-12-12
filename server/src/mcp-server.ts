@@ -49,6 +49,7 @@ const BudgetPresetEnum = z.enum([
   "custom",
 ]);
 const ReviewModeEnum = z.enum(["deep", "quick"]);
+const ReviewTypeEnum = z.enum(["code", "plan", "advice"]);
 const VerdictEnum = z.enum([
   "lgtm",
   "approve_with_notes",
@@ -81,7 +82,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   const server = new McpServer(
     {
       name: "code-reviewer",
-      version: "1.2.5",
+      version: "1.3.0",
     },
     {
       capabilities: {
@@ -176,9 +177,9 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   server.registerTool(
     "cross_review",
     {
-      title: "Cross-Model Code Review",
+      title: "Cross-Model Code / Plan Review & Advice",
       description:
-        "Start an independent background code review using the configured external LLM API. PASS-BY-REFERENCE ONLY: pass only repo_path, concise 1-2 sentence intent, and optional focus/files/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and a wait_command to execute in background via run_command (WaitMsBeforeAsync=500).",
+        "Start an independent background review or technical consultation using the configured external LLM API. Supports code/diff review (review_type='code'), architecture/implementation plan review (review_type='plan'), and open-ended optimization/algorithm/refactoring advice (review_type='advice'). PASS-BY-REFERENCE ONLY: pass only repo_path, concise intent/question, and optional review_type/focus/files/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and a wait_command to execute in background via run_command (WaitMsBeforeAsync=500).",
       inputSchema: {
         repo_path: z
           .string()
@@ -215,7 +216,12 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         mode: ReviewModeEnum.optional()
           .default("deep")
           .describe(
-            "'deep' (default): multi-turn read-only agent inspecting diff & call chains. 'quick': single-turn fast review.",
+            "'deep' (default): multi-turn read-only agent inspecting repo, diffs & call chains. 'quick': single-turn fast pass.",
+          ),
+        review_type: ReviewTypeEnum.optional()
+          .default("code")
+          .describe(
+            "'code' (default): code/diff bug & risk review. 'plan': review a design/architecture/implementation plan against the real codebase. 'advice': propose concrete optimization, algorithm, or refactoring recommendations grounded in the codebase.",
           ),
         profile: z
           .string()
@@ -263,6 +269,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           files: args.files,
           git_ref: args.git_ref,
           mode: args.mode ?? "deep",
+          review_type: args.review_type ?? "code",
           profile,
         });
 
@@ -278,6 +285,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           model: job.model,
           profile_name: job.profile_name,
           mode: job.mode,
+          review_type: job.review_type ?? "code",
           step: job.step,
           max_steps: job.max_steps,
           max_duration_ms: job.max_duration_ms,
@@ -291,7 +299,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         const modelText = [
           `status: running`,
           `job_id: ${job.job_id}`,
-          `profile: ${job.profile_name} (${job.model}, mode=${job.mode})`,
+          `profile: ${job.profile_name} (${job.model}, mode=${job.mode}, type=${job.review_type ?? "code"})`,
           `wait_command: ${waitCommand}`,
           `Next step: immediately invoke run_command with wait_command and WaitMsBeforeAsync=500, then end your turn to wait for automatic completion notification.`,
         ].join("\n");
@@ -356,6 +364,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             profile_name: rec.profile_name,
             model: rec.model,
             mode: rec.mode,
+            review_type: rec.review_type ?? "code",
             turns: rec.turns,
             duration_ms: rec.duration_ms,
             created_at: rec.created_at,
@@ -389,6 +398,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             profile_name: job.profile_name,
             model: job.model,
             mode: job.mode,
+            review_type: job.review_type ?? "code",
             step: job.step,
             max_steps: job.max_steps,
             max_duration_ms: job.max_duration_ms,

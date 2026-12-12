@@ -5,6 +5,7 @@ import type {
   ReviewDetailRecord,
   ReviewFinding,
   ReviewMode,
+  ReviewType,
   ReviewUsage,
   ReviewVerdict,
   ToolTraceEntry,
@@ -26,6 +27,7 @@ export interface CrossReviewRequest {
   files?: string[];
   git_ref?: string;
   mode: ReviewMode;
+  review_type?: ReviewType;
   profile: ProfileStored;
 }
 
@@ -72,18 +74,88 @@ Rules:
   "markdown_report": "Complete detailed Markdown review report with context, verified call-chain notes, and recommendations. Cite exact \`relative/path:line\` (or \`relative/path:start-end\`) in every finding heading inside markdown_report as well."
 }`;
 
-const DEEP_SYSTEM_PROMPT = `${SYSTEM_PROMPT_BASE}
+const SYSTEM_PROMPT_PLAN = `You are an independent, pragmatic principal architect reviewing an engineering design, architecture, or implementation plan against the actual codebase.
+Your job is to verify assumptions against real code, identify concrete flaws or missing pieces before implementation begins, evaluate trade-offs, and propose sharper design alternatives.
+
+Rules:
+1. Verify every architectural claim against actual files in the repository (do NOT assume there is a git diff). ALWAYS include exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) whenever a point references specific code.
+2. Severity Calibration for Plan Reviews:
+   - "blocking": Concrete design flaws, broken invariants, or impossible assumptions that conflict with the actual codebase and MUST be resolved before implementation.
+   - "risk": Real architectural trade-offs, coupling/scaling concerns, migration hazards, or ambiguous boundaries worth deciding upfront.
+   - "suggestion": Concrete design improvements, simplifications, cleaner abstractions, or alternative approaches (always explain why it is better in \`detail\` and how to do it in \`suggestion\`).
+   - Keep purely defensive "just-in-case" hardening out of \`blocking\`/\`risk\` (put under \`suggestion\` prefixed \`[Defensive] \` unless \`focus\` explicitly requests security hardening).
+3. CRITICAL OUTPUT FORMAT: Your FINAL response MUST be ONLY a single valid JSON object (wrapped in \`\`\`json ... \`\`\` or raw JSON) matching this exact schema — do NOT respond with plain prose outside JSON:
+{
+  "verdict": "lgtm" | "approve_with_notes" | "changes_requested",
+  "summary": "1-2 concise sentences summarizing the plan assessment.",
+  "findings": [
+    {
+      "severity": "blocking" | "risk" | "suggestion",
+      "title": "Short issue or design proposal title",
+      "file": "relative/path/to/file.ts",
+      "line": "42-58",
+      "detail": "Concrete rationale grounded in the actual codebase (NEVER leave empty).",
+      "suggestion": "Actionable design revision or alternative."
+    }
+  ],
+  "markdown_report": "Complete detailed Markdown plan review with verified codebase references, trade-off analysis, and concrete recommendations. Cite exact \`relative/path:line\` in headings."
+}`;
+
+const SYSTEM_PROMPT_ADVICE = `You are an independent, pragmatic principal engineer and technical advisor grounded in the actual repository.
+Your job is NOT just to find bugs — the user is asking for concrete technical advice, algorithm/performance optimizations, refactoring strategies, or design recommendations based on the real codebase.
+
+Rules:
+1. Inspect the actual code, configs, data flows, and experiments in the repository first (do NOT expect a git diff). ALWAYS include exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) so the user can act immediately.
+2. Output Structure for Technical Advice & Proposals:
+   - "suggestion": Your PRIMARY output — prioritized, concrete, actionable recommendations, algorithm/architecture optimizations, or design options. Every item MUST have a substantive \`detail\` (root cause, bottleneck, or rationale grounded in code) AND a concrete \`suggestion\` (specific implementation approach, expected gain, and trade-offs).
+   - "risk": Real constraints, bottlenecks, or subtle caveats in the current implementation that any proposed optimization must respect.
+   - "blocking": Use ONLY if you uncover a severe existing correctness bug in the codebase that must be fixed first before optimizations are valid.
+   - Return \`"verdict": "approve_with_notes"\` (or \`"lgtm"\` if no blocking bugs exist) — NEVER force \`"changes_requested"\` just because you have optimization suggestions.
+3. CRITICAL OUTPUT FORMAT: Your FINAL response MUST be ONLY a single valid JSON object (wrapped in \`\`\`json ... \`\`\` or raw JSON) matching this exact schema — do NOT respond with plain prose outside JSON:
+{
+  "verdict": "lgtm" | "approve_with_notes" | "changes_requested",
+  "summary": "1-2 concise sentences summarizing the core diagnosis and top recommendations.",
+  "findings": [
+    {
+      "severity": "suggestion" | "risk" | "blocking",
+      "title": "Short prioritized recommendation or finding title",
+      "file": "relative/path/to/file.ts",
+      "line": "42-58",
+      "detail": "Evidence-backed analysis, bottleneck, or rationale from the repo (NEVER leave empty).",
+      "suggestion": "Concrete actionable step, design change, or experiment to try."
+    }
+  ],
+  "markdown_report": "Complete detailed Markdown advisory report with prioritized recommendations, concrete implementation sketches, expected impact, and trade-offs. Cite exact \`relative/path:line\`."
+}`;
+
+function buildSystemPrompt(reviewType: ReviewType, mode: ReviewMode): string {
+  const base =
+    reviewType === "plan"
+      ? SYSTEM_PROMPT_PLAN
+      : reviewType === "advice"
+        ? SYSTEM_PROMPT_ADVICE
+        : SYSTEM_PROMPT_BASE;
+
+  if (mode === "quick") {
+    return `${base}
+
+All relevant repository excerpts and context are provided in the user prompt. Perform a focused single-pass analysis and output ONLY the final JSON object directly.`;
+  }
+
+  const startHint =
+    reviewType === "code"
+      ? "- Start by inspecting git_diff (use stat_only=true first for large diffs) or reading the specified target files."
+      : "- Start by reading the specified target files, or use list_files / grep_search to locate the relevant modules (only use git_diff if uncommitted changes are relevant).";
+
+  return `${base}
 
 You have read-only tools confined to the repository: git_diff, read_file, grep_search, list_files.
 Strategy:
-- Start by inspecting git_diff (use stat_only=true first for large diffs) or reading the specified target files.
-- **Batch independent read-only tool calls in parallel within a single turn** (e.g., call read_file on 3–5 related files or combine git_diff + grep_search in one turn) to minimize round-trips and explore faster.
-- Use read_file and grep_search to verify callers, types, invariants, and edge cases around the diff. Never repeat the exact same tool call with identical arguments.
+${startHint}
+- **Batch independent read-only tool calls in parallel within a single turn** (e.g., call read_file on 3–5 related files or combine list_files + grep_search in one turn) to minimize round-trips and explore faster.
+- Use read_file and grep_search to verify callers, types, invariants, and bottlenecks. Never repeat the exact same tool call with identical arguments.
 - Once you have enough evidence, stop calling tools immediately and output ONLY the final JSON object.`;
-
-const QUICK_SYSTEM_PROMPT = `${SYSTEM_PROMPT_BASE}
-
-All relevant diff and file excerpts are provided in the user prompt. Perform a focused single-pass review and output ONLY the final JSON object directly.`;
+}
 
 export async function runCrossReview(
   req: CrossReviewRequest,
@@ -97,6 +169,8 @@ export async function runCrossReview(
   };
 
   checkAborted();
+  const reviewType: ReviewType = req.review_type ?? "code";
+  const systemPrompt = buildSystemPrompt(reviewType, req.mode);
   const start = Date.now();
   const sandbox = new RepoSandbox(req.repo_path);
   const reviewId = historyStore.generateId();
@@ -149,7 +223,7 @@ export async function runCrossReview(
       });
       const resp = await callProviderTurn({
         profile: req.profile,
-        systemPrompt: QUICK_SYSTEM_PROMPT,
+        systemPrompt,
         messages: [{ role: "user", text: contextBundle }],
         signal: quickController.signal,
         onRetry: (info) => {
@@ -281,7 +355,7 @@ export async function runCrossReview(
         try {
           resp = await callProviderTurn({
             profile: req.profile,
-            systemPrompt: DEEP_SYSTEM_PROMPT,
+            systemPrompt,
             messages,
             tools: REPO_TOOL_DEFINITIONS,
             signal: explorationController.signal,
@@ -450,9 +524,15 @@ export async function runCrossReview(
         max_steps: reportedMaxSteps,
         current_action: `${synthesisReason}，正在汇总最终审查结论…`,
       });
+      const synthesisInstruction =
+        reviewType === "advice"
+          ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your prioritized, actionable recommendations right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line` (or `\"start-end\"` range), non-empty `detail` (rationale), and concrete `suggestion` on every item."
+          : reviewType === "plan"
+            ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your plan review right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line`, non-empty `detail`, and concrete `suggestion` for design improvements."
+            : "Exploration phase has ended. Do NOT request any more tools. Based on all code and diffs you have already inspected, synthesize your verified findings right now and output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.";
       messages.push({
         role: "user",
-        text: "Exploration phase has ended. Do NOT request any more tools. Based on all code and diffs you have already inspected, synthesize your verified findings right now and output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.",
+        text: synthesisInstruction,
       });
       const synthController = new AbortController();
       const onSynthAbort = () => synthController.abort();
@@ -468,7 +548,7 @@ export async function runCrossReview(
       try {
         const finalResp = await callProviderTurn({
           profile: req.profile,
-          systemPrompt: DEEP_SYSTEM_PROMPT,
+          systemPrompt,
           messages,
           tools: undefined,
           signal: synthController.signal,
@@ -503,7 +583,7 @@ export async function runCrossReview(
 
   checkAborted();
   validateFinalProviderOutput(finalRawText, finalStopReason);
-  const parsed = parseReviewResponse(finalRawText);
+  const parsed = parseReviewResponse(finalRawText, reviewType);
   const blockingCount = parsed.findings.filter(
     (f) => f.severity === "blocking",
   ).length;
@@ -523,6 +603,7 @@ export async function runCrossReview(
     git_ref: req.git_ref,
     files: req.files,
     mode: req.mode,
+    review_type: reviewType,
     profile_id: req.profile.id,
     profile_name: req.profile.name,
     protocol: req.profile.protocol,
@@ -555,6 +636,7 @@ export async function runCrossReview(
     profileName: req.profile.name,
     model: req.profile.model,
     mode: req.mode,
+    reviewType,
     turns,
     durationMs,
     reportPath,
@@ -640,16 +722,30 @@ function buildDeepInitialPrompt(
   repoRoot: string,
   req: CrossReviewRequest,
 ): string {
-  const lines = [`Repository: ${repoRoot}`, `Change Intent: ${req.intent}`];
+  const reviewType: ReviewType = req.review_type ?? "code";
+  const intentLabel =
+    reviewType === "plan"
+      ? "Plan / Design to Review"
+      : reviewType === "advice"
+        ? "Goal / Advisory Question"
+        : "Change Intent";
+  const lines = [
+    `Repository: ${repoRoot}`,
+    `Review Type: ${reviewType}`,
+    `${intentLabel}: ${req.intent}`,
+  ];
   if (req.focus) lines.push(`Focus Areas: ${req.focus}`);
   if (req.git_ref) lines.push(`Git Ref / Range: ${req.git_ref}`);
   if (req.files && req.files.length > 0) {
     lines.push(`Target Files:\n${req.files.map((f) => `- ${f}`).join("\n")}`);
   }
-  lines.push(
-    "",
-    "Please inspect the changes using the read-only repository tools, trace relevant call chains and invariants, and produce your final structured JSON review.",
-  );
+  const closing =
+    reviewType === "advice"
+      ? "Please inspect the relevant modules and implementations using the read-only repository tools, and produce prioritized, concrete recommendations in the required structured JSON format."
+      : reviewType === "plan"
+        ? "Please inspect the relevant codebase architecture and contracts using the read-only repository tools, evaluate the proposed plan against the real code, and produce your structured JSON plan review."
+        : "Please inspect the changes using the read-only repository tools, trace relevant call chains and invariants, and produce your final structured JSON review.";
+  lines.push("", closing);
   return lines.join("\n");
 }
 
@@ -658,24 +754,35 @@ async function collectQuickContext(
   req: CrossReviewRequest,
   signal?: AbortSignal,
 ): Promise<string> {
+  const reviewType: ReviewType = req.review_type ?? "code";
   const sections: string[] = [
     `Repository: ${sandbox.repoRoot}`,
-    `Change Intent: ${req.intent}`,
+    `Review Type: ${reviewType}`,
+    `${reviewType === "advice" ? "Goal / Advisory Question" : reviewType === "plan" ? "Plan / Design to Review" : "Change Intent"}: ${req.intent}`,
   ];
   if (req.focus) sections.push(`Focus Areas: ${req.focus}`);
   if (req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
 
-  try {
-    const diffText = await sandbox.gitDiff({
-      git_ref: req.git_ref,
-      maxBytes: 56 * 1024,
-      signal,
-    });
-    sections.push(`\n## Git Diff\n\`\`\`diff\n${diffText}\n\`\`\``);
-  } catch (err) {
-    sections.push(
-      `\n## Git Diff\n(git diff unavailable: ${err instanceof Error ? err.message : String(err)})`,
-    );
+  if (reviewType === "code" || req.git_ref) {
+    try {
+      const diffText = await sandbox.gitDiff({
+        git_ref: req.git_ref,
+        maxBytes: 56 * 1024,
+        signal,
+      });
+      sections.push(`\n## Git Diff\n\`\`\`diff\n${diffText}\n\`\`\``);
+    } catch (err) {
+      sections.push(
+        `\n## Git Diff\n(git diff unavailable: ${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  } else if (!req.files || req.files.length === 0) {
+    try {
+      const tree = sandbox.listFiles({ max_depth: 2 });
+      sections.push(`\n## Repository Layout\n\`\`\`\n${tree}\n\`\`\``);
+    } catch {
+      // ignore layout fallback failure
+    }
   }
 
   if (req.files && req.files.length > 0) {
@@ -739,12 +846,17 @@ interface ParsedReview {
   markdownReport: string;
 }
 
-export function parseReviewResponse(rawText: string): ParsedReview {
+export function parseReviewResponse(
+  rawText: string,
+  reviewType: ReviewType = "code",
+): ParsedReview {
+  const defaultSev: FindingSeverity =
+    reviewType === "advice" ? "suggestion" : "risk";
   const trimmed = (rawText || "").trim();
   const parsedJson = extractBalancedReviewJson(trimmed);
 
   if (parsedJson) {
-    const findings = extractFindingsFromJson(parsedJson);
+    const findings = extractFindingsFromJson(parsedJson, defaultSev);
     const verdict = normalizeVerdict(parsedJson.verdict, findings);
     const summary =
       typeof parsedJson.summary === "string" && parsedJson.summary.trim()
@@ -865,11 +977,17 @@ function findMatchingBrace(text: string, startIdx: number): number {
   return -1;
 }
 
-function extractFindingsFromJson(obj: Record<string, unknown>): ReviewFinding[] {
-  const direct = normalizeFindings(obj.findings);
+function extractFindingsFromJson(
+  obj: Record<string, unknown>,
+  defaultSeverity: FindingSeverity = "risk",
+): ReviewFinding[] {
+  const direct = normalizeFindings(
+    obj.findings ?? obj.items ?? obj.issues,
+    defaultSeverity,
+  );
   if (direct.length > 0) return direct;
 
-  // Support alternate JSON shapes: { blocking: [...], risks: [...], suggestions: [...] }
+  // Support alternate JSON shapes: { blocking: [...], risks: [...], suggestions/recommendations: [...] }
   const out: ReviewFinding[] = [];
   const pushTyped = (arr: unknown, sev: FindingSeverity) => {
     if (!Array.isArray(arr)) return;
@@ -877,14 +995,47 @@ function extractFindingsFromJson(obj: Record<string, unknown>): ReviewFinding[] 
       if (typeof item === "string" && item.trim()) {
         out.push({ severity: sev, title: item.trim().slice(0, 120), detail: item.trim() });
       } else if (item && typeof item === "object") {
-        out.push(...normalizeFindings([{ ...(item as Record<string, unknown>), severity: sev }]));
+        out.push(
+          ...normalizeFindings(
+            [{ ...(item as Record<string, unknown>), severity: sev }],
+            sev,
+          ),
+        );
       }
     }
   };
-  pushTyped(obj.blocking ?? obj.blocking_bugs, "blocking");
-  pushTyped(obj.risks ?? obj.warnings, "risk");
-  pushTyped(obj.suggestions ?? obj.nits, "suggestion");
+  pushTyped(obj.blocking ?? obj.blocking_bugs ?? obj.blockers ?? obj.flaws ?? obj.critical, "blocking");
+  pushTyped(obj.risks ?? obj.warnings ?? obj.concerns ?? obj.caveats ?? obj.trade_offs ?? obj.tradeoffs, "risk");
+  pushTyped(
+    obj.suggestions ??
+      obj.recommendations ??
+      obj.proposals ??
+      obj.ideas ??
+      obj.optimizations ??
+      obj.improvements ??
+      obj.nits,
+    "suggestion",
+  );
   return out;
+}
+
+function classifySectionHeading(headingText: string): FindingSeverity | null {
+  const h = headingText.trim().toLowerCase();
+  // Only match concise section headings (e.g., "Blocking Bugs", "Risks", "Recommendations"), not long finding titles
+  if (h.length > 48) return null;
+  if (/^(?:\d+[.)]\s*)?(?:blocking|critical|bugs?|errors?|blockers?|阻塞|严重|高危)(?:\b|[\s/（(：:-]|$)/.test(h)) {
+    return "blocking";
+  }
+  if (/^(?:\d+[.)]\s*)?(?:risks?|warnings?|concerns?|caveats?|trade-?offs?|风险|警告|中危|隐患)(?:\b|[\s/（(：:-]|$)/.test(h)) {
+    return "risk";
+  }
+  if (/^(?:\d+[.)]\s*)?(?:suggestions?|recommendations?|proposals?|optimizations?|improvements?|ideas?|nits?|建议|优化|方案|改进|低危)(?:\b|[\s/（(：:-]|$)/.test(h)) {
+    return "suggestion";
+  }
+  if (/^(?:\d+[.)]\s*)?(?:findings?|issues?|problems?|问题|发现)(?:\b|[\s/（(：:-]|$)/.test(h)) {
+    return "risk";
+  }
+  return null;
 }
 
 function parseMarkdownFindings(md: string): ReviewFinding[] {
@@ -892,52 +1043,95 @@ function parseMarkdownFindings(md: string): ReviewFinding[] {
   const lines = md.split(/\r?\n/);
   const findings: ReviewFinding[] = [];
   let sectionSeverity: FindingSeverity | null = null;
-  let currentBlock: { severity: FindingSeverity; raw: string } | null = null;
+  let currentBlock: {
+    severity: FindingSeverity;
+    headingTitle?: string;
+    bodyLines: string[];
+    listIndent?: number;
+  } | null = null;
+  let inCodeFence = false;
 
   const flush = () => {
     if (!currentBlock) return;
-    const f = parseMarkdownItem(currentBlock.raw, currentBlock.severity);
+    const f = parseMarkdownItem(
+      currentBlock.bodyLines.join("\n"),
+      currentBlock.severity,
+      currentBlock.headingTitle,
+    );
     if (f) findings.push(f);
     currentBlock = null;
   };
 
   for (const line of lines) {
-    const heading = /^#{1,4}\s+(.+)$/.exec(line.trim());
-    if (heading) {
-      flush();
-      const h = heading[1].toLowerCase();
-      if (/\b(?:blocking|critical|bugs?|errors?)\b|阻塞|严重|高危/.test(h)) {
-        sectionSeverity = "blocking";
-      } else if (/\b(?:risks?|warnings?|concerns?)\b|风险|警告|中危/.test(h)) {
-        sectionSeverity = "risk";
-      } else if (/\b(?:suggestions?|nits?|improvements?)\b|建议|优化|低危/.test(h)) {
-        sectionSeverity = "suggestion";
-      } else if (/\bfindings?\b|问题|发现/.test(h)) {
-        sectionSeverity = "risk";
-      } else {
-        sectionSeverity = null;
-      }
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      if (currentBlock) currentBlock.bodyLines.push(line);
+      continue;
+    }
+    if (inCodeFence) {
+      if (currentBlock) currentBlock.bodyLines.push(line);
       continue;
     }
 
-    const itemStart = /^\s*(?:\d+[.)]|[-*+])\s+(.+)$/.exec(line);
-    if (itemStart) {
-      const content = itemStart[1].trim();
+    const heading = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (heading) {
+      const level = heading[1].length;
+      const hText = heading[2].trim();
+      const secSev = classifySectionHeading(hText);
+      if (secSev) {
+        flush();
+        sectionSeverity = secSev;
+        continue;
+      }
+      // Treat ### / #### item headings (e.g. "### [RISK] Title" or "### 1. Title" inside a findings section) as full findings
+      const explicitHeadingSev = detectExplicitSeverity(hText);
+      if (level >= 3 && (explicitHeadingSev || sectionSeverity)) {
+        flush();
+        currentBlock = {
+          severity: explicitHeadingSev ?? sectionSeverity ?? "risk",
+          headingTitle: hText,
+          bodyLines: [],
+        };
+        continue;
+      }
+      flush();
+      sectionSeverity = null;
+      continue;
+    }
+
+    const itemMatch = /^(\s*)(?:\d+[.)]|[-*+])\s+(.+)$/.exec(line);
+    if (itemMatch) {
+      const indent = itemMatch[1].length;
+      const content = itemMatch[2].trim();
+      // Indented sub-bullets belong to the current finding (e.g. "  - Root cause: ...", "  - Suggestion: ...")
+      if (
+        currentBlock &&
+        (currentBlock.headingTitle !== undefined ||
+          (currentBlock.listIndent !== undefined && indent >= currentBlock.listIndent + 2))
+      ) {
+        currentBlock.bodyLines.push(trimmed);
+        continue;
+      }
       const explicitSev = detectExplicitSeverity(content);
       if (explicitSev || sectionSeverity) {
         flush();
         currentBlock = {
           severity: explicitSev ?? sectionSeverity ?? "risk",
-          raw: content,
+          bodyLines: [content],
+          listIndent: indent,
         };
         continue;
       }
     }
 
-    if (currentBlock && line.trim()) {
-      currentBlock.raw += " " + line.trim();
-    } else if (currentBlock && !line.trim()) {
-      flush();
+    if (currentBlock) {
+      if (trimmed) {
+        currentBlock.bodyLines.push(trimmed);
+      } else if (currentBlock.bodyLines.length > 0) {
+        // Preserve paragraph break inside multi-paragraph findings instead of prematurely truncating detail!
+        currentBlock.bodyLines.push("");
+      }
     }
   }
   flush();
@@ -961,7 +1155,7 @@ function detectExplicitSeverity(text: string): FindingSeverity | null {
     return "risk";
   }
   if (
-    /(?:^|[\s*[(\[])(?:P3|P4|suggestion|nit|low|info)(?:\b|[\s*\])·:—-])|(?:建议|优化|低危)/i.test(
+    /(?:^|[\s*[(\[])(?:P3|P4|suggestion|recommendation|proposal|optimization|nit|low|info)(?:\b|[\s*\])·:—-])|(?:建议|优化|方案|低危)/i.test(
       head,
     )
   ) {
@@ -970,36 +1164,78 @@ function detectExplicitSeverity(text: string): FindingSeverity | null {
   return null;
 }
 
+function stripLeadingSeverityTag(text: string): string {
+  return text
+    .replace(
+      /^(?:\d+[.)]\s*)?(?:\[)?(?:P[0-4](?:\s+if\s+confirmed)?|blocking|blocker|risk|suggestion|recommendation|proposal|critical|阻塞|风险|建议|优化|方案)(?:\])?\s*[·:\-—|]*\s*/i,
+      "",
+    )
+    .replace(/[.。]+$/, "")
+    .trim();
+}
+
 function parseMarkdownItem(
   raw: string,
   severity: FindingSeverity,
+  headingTitle?: string,
 ): ReviewFinding | null {
   const cleaned = raw.trim();
-  if (!cleaned) return null;
+  const fullForLoc = headingTitle ? `${headingTitle}\n${cleaned}` : cleaned;
+  if (!cleaned && !headingTitle) return null;
 
-  // Extract file:line (or file:start-end) from markdown links, backticks, or bare paths
-  const extractedLoc = extractLocationFromText(cleaned);
+  const extractedLoc = extractLocationFromText(fullForLoc);
   const file = extractedLoc.file;
   const line = extractedLoc.line;
 
-  // Extract bold title if present: **Title.** rest
-  const boldTitle = /^\*\*([^*]+)\*\*\s*(.*)$/.exec(cleaned);
   let title: string;
-  let detail: string;
-  if (boldTitle) {
-    title = boldTitle[1]
-      .replace(/^(?:P[0-4](?:\s+if\s+confirmed)?|blocking|risk|suggestion|critical|阻塞|风险|建议)\s*[·:\-—|]*\s*/i, "")
-      .replace(/[.。]+$/, "")
-      .trim();
-    detail = boldTitle[2].trim() || boldTitle[1].trim();
+  let body: string;
+
+  if (headingTitle) {
+    title = stripLeadingSeverityTag(
+      headingTitle
+        .replace(/\s*\(`?[^)`]+`?\)\s*$/, "")
+        .replace(/^\*\*|\*\*$/g, "")
+        .trim(),
+    );
+    body = cleaned;
   } else {
-    const firstSentence = cleaned.split(/(?<=[.。!?])\s+/)[0] || cleaned;
-    title = firstSentence.slice(0, 100);
-    detail = cleaned;
+    const firstBreak = cleaned.indexOf("\n");
+    const firstLine = firstBreak >= 0 ? cleaned.slice(0, firstBreak).trim() : cleaned;
+    const restLines = firstBreak >= 0 ? cleaned.slice(firstBreak + 1).trim() : "";
+
+    const boldTitle = /^\*\*([^*]+)\*\*\s*(.*)$/.exec(firstLine);
+    if (boldTitle) {
+      title = stripLeadingSeverityTag(boldTitle[1]);
+      const inlineRest = boldTitle[2].trim();
+      body = [inlineRest, restLines].filter(Boolean).join("\n").trim();
+    } else {
+      const firstSentence = firstLine.split(/(?<=[.。!?])\s+/)[0] || firstLine;
+      title = stripLeadingSeverityTag(firstSentence.slice(0, 110));
+      body = restLines ? `${firstLine}\n${restLines}` : cleaned;
+    }
   }
 
+  // Extract explicit Suggestion / Recommendation / 建议 / 方案 block from body if present
+  let detail = body;
+  let suggestion: string | undefined;
+  const sugMatch =
+    /(?:^|\n)\s*(?:[-*+]\s*)?(?:\*\*)?(?:Suggestion|Recommendation|Proposal|Fix|Action|建议|修改建议|优化建议|改进方案)(?:\*\*)?\s*[:：]\s*([\s\S]+)$/i.exec(
+      body,
+    );
+  if (sugMatch) {
+    suggestion = sugMatch[1].trim();
+    detail = body.slice(0, sugMatch.index).trim();
+  }
+
+  if (!detail && suggestion) {
+    detail = suggestion;
+  }
+  if (!detail && title) {
+    detail = title;
+  }
   if (!title) title = "Finding";
-  return { severity, title, file, line, detail };
+
+  return { severity, title, file, line, detail, suggestion };
 }
 
 function extractCleanSummary(text: string): string {
@@ -1024,14 +1260,17 @@ function extractCleanSummary(text: string): string {
   return (lastSpace > 120 ? sliced.slice(0, lastSpace) : sliced).trim() + "…";
 }
 
-function normalizeFindings(raw: unknown): ReviewFinding[] {
+function normalizeFindings(
+  raw: unknown,
+  defaultSeverity: FindingSeverity = "risk",
+): ReviewFinding[] {
   if (!Array.isArray(raw)) return [];
   const out: ReviewFinding[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
-    const rawSev = String(obj.severity || "risk").toLowerCase();
-    let severity: FindingSeverity = "risk";
+    const rawSev = String(obj.severity || "").toLowerCase().trim();
+    let severity: FindingSeverity = defaultSeverity;
     if (
       rawSev === "blocking" ||
       rawSev === "critical" ||
@@ -1044,21 +1283,77 @@ function normalizeFindings(raw: unknown): ReviewFinding[] {
     ) {
       severity = "blocking";
     } else if (
+      rawSev === "risk" ||
+      rawSev === "warning" ||
+      rawSev === "warn" ||
+      rawSev === "medium" ||
+      rawSev === "p2" ||
+      rawSev === "风险" ||
+      rawSev === "警告"
+    ) {
+      severity = "risk";
+    } else if (
       rawSev === "suggestion" ||
+      rawSev === "recommendation" ||
+      rawSev === "proposal" ||
+      rawSev === "optimization" ||
+      rawSev === "improvement" ||
+      rawSev === "idea" ||
       rawSev === "info" ||
       rawSev === "nit" ||
       rawSev === "low" ||
       rawSev === "p3" ||
-      rawSev === "建议"
+      rawSev === "p4" ||
+      rawSev === "建议" ||
+      rawSev === "优化" ||
+      rawSev === "方案"
     ) {
       severity = "suggestion";
     }
 
-    const title = String(obj.title || "Finding").trim();
-    const detail = String(obj.detail || obj.description || "").trim();
+    const title = firstNonEmptyString(
+      obj.title,
+      obj.heading,
+      obj.name,
+      obj.topic,
+      obj.issue,
+      obj.item,
+      obj.summary,
+    ) || "Finding";
+    const suggestion = firstNonEmptyString(
+      obj.suggestion,
+      obj.recommendation,
+      obj.proposal,
+      obj.fix,
+      obj.action,
+      obj.remediation,
+      obj.solution,
+      obj.mitigation,
+      obj.next_step,
+      obj.implementation,
+    );
+    const detail =
+      firstNonEmptyString(
+        obj.detail,
+        obj.details,
+        obj.description,
+        obj.explanation,
+        obj.rationale,
+        obj.analysis,
+        obj.reason,
+        obj.body,
+        obj.impact,
+        obj.evidence,
+        obj.context,
+        obj.content,
+        obj.problem,
+        obj.finding,
+      ) ||
+      suggestion ||
+      "";
     if (!title && !detail) continue;
 
-    const loc = resolveFindingLocation(obj, title, detail);
+    const loc = resolveFindingLocation(obj, title, `${detail}\n${suggestion ?? ""}`);
 
     out.push({
       severity,
@@ -1066,13 +1361,26 @@ function normalizeFindings(raw: unknown): ReviewFinding[] {
       file: loc.file,
       line: loc.line,
       detail,
-      suggestion:
-        typeof obj.suggestion === "string" && obj.suggestion.trim()
-          ? obj.suggestion.trim()
-          : undefined,
+      suggestion: suggestion || undefined,
     });
   }
   return out;
+}
+
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim()) {
+      return v.trim();
+    }
+    if (Array.isArray(v)) {
+      const joined = v
+        .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        .map((x) => x.trim())
+        .join(" ");
+      if (joined) return joined;
+    }
+  }
+  return "";
 }
 
 function normalizePathString(rawPath: string): string {
@@ -1293,6 +1601,7 @@ function buildFallbackMarkdown(
 }
 
 const MAX_COMPACT_REVIEW_CHARS = 2200;
+const MAX_COMPACT_ADVISORY_CHARS = 2800;
 
 export function formatCompactReviewText(params: {
   reviewId: string;
@@ -1302,20 +1611,23 @@ export function formatCompactReviewText(params: {
   profileName: string;
   model: string;
   mode: ReviewMode;
+  reviewType?: ReviewType;
   turns: number;
   durationMs: number;
   reportPath?: string;
 }): string {
+  const reviewType: ReviewType = params.reviewType ?? "code";
   const blocking = params.findings.filter((f) => f.severity === "blocking");
   const risks = params.findings.filter((f) => f.severity === "risk");
   const suggestions = params.findings.filter(
     (f) => f.severity === "suggestion",
   );
 
+  const typeSuffix = reviewType === "code" ? "" : ` | type=${reviewType}`;
   // Header metadata is placed at the top so review_id and full report path can NEVER be truncated.
   const headerLines: string[] = [
     `Verdict: ${params.verdict.toUpperCase()} (${blocking.length} blocking, ${risks.length} risk, ${suggestions.length} suggestion)`,
-    `Review ID: ${params.reviewId} | Profile: ${params.profileName} (${params.model}) | ${params.mode} | ${params.turns} turns | ${(params.durationMs / 1000).toFixed(1)}s`,
+    `Review ID: ${params.reviewId} | Profile: ${params.profileName} (${params.model}) | ${params.mode}${typeSuffix} | ${params.turns} turns | ${(params.durationMs / 1000).toFixed(1)}s`,
   ];
   if (params.reportPath) {
     headerLines.push(
@@ -1324,15 +1636,19 @@ export function formatCompactReviewText(params: {
   }
   headerLines.push(`Summary: ${cleanCompactLine(params.summary, 240)}`);
 
+  // In plan / advice mode, suggestions ARE primary output — expand them directly instead of collapsing to 1 line!
+  const expandSuggestions =
+    (reviewType === "advice" || reviewType === "plan") && suggestions.length > 0;
   const suggestionsFooter =
-    suggestions.length > 0
+    !expandSuggestions && suggestions.length > 0
       ? `Suggestions: ${suggestions.length} low-priority items (see Full Report if needed)`
       : null;
 
   if (
     params.verdict === "lgtm" &&
     blocking.length === 0 &&
-    risks.length === 0
+    risks.length === 0 &&
+    !expandSuggestions
   ) {
     if (suggestionsFooter) {
       headerLines.push("", suggestionsFooter);
@@ -1340,49 +1656,111 @@ export function formatCompactReviewText(params: {
     return headerLines.join("\n");
   }
 
+  const maxChars =
+    reviewType === "code"
+      ? MAX_COMPACT_REVIEW_CHARS
+      : MAX_COMPACT_ADVISORY_CHARS;
   const headerText = headerLines.join("\n");
   const footerReserve = suggestionsFooter ? suggestionsFooter.length + 2 : 0;
   const bodyBudget = Math.max(
-    450,
-    MAX_COMPACT_REVIEW_CHARS - headerText.length - footerReserve - 4,
+    500,
+    maxChars - headerText.length - footerReserve - 4,
   );
 
   const lines: string[] = [...headerLines];
 
-  if (blocking.length > 0 && risks.length > 0) {
-    const blockingBudget = Math.max(280, Math.floor(bodyBudget * 0.6));
-    const blockingSec = renderFindingSection(
-      `Blocking Bugs (${blocking.length}):`,
-      blocking,
-      10,
-      blockingBudget,
-    );
-    lines.push("", ...blockingSec.lines);
+  type SectionSpec = {
+    heading: string;
+    items: ReviewFinding[];
+    maxItems: number;
+    weight: number;
+    includeSuggestionAction: boolean;
+  };
+  const sections: SectionSpec[] = [];
+  if (reviewType === "advice") {
+    if (suggestions.length > 0) {
+      sections.push({
+        heading: `Recommendations (${suggestions.length}):`,
+        items: suggestions,
+        maxItems: 10,
+        weight: 0.65,
+        includeSuggestionAction: true,
+      });
+    }
+    if (blocking.length > 0) {
+      sections.push({
+        heading: `Blocking Issues (${blocking.length}):`,
+        items: blocking,
+        maxItems: 6,
+        weight: 0.2,
+        includeSuggestionAction: false,
+      });
+    }
+    if (risks.length > 0) {
+      sections.push({
+        heading: `Risks & Constraints (${risks.length}):`,
+        items: risks,
+        maxItems: 6,
+        weight: 0.15,
+        includeSuggestionAction: false,
+      });
+    }
+  } else {
+    if (blocking.length > 0) {
+      sections.push({
+        heading:
+          reviewType === "plan"
+            ? `Blocking Design Flaws (${blocking.length}):`
+            : `Blocking Bugs (${blocking.length}):`,
+        items: blocking,
+        maxItems: 10,
+        weight: 0.55,
+        includeSuggestionAction: false,
+      });
+    }
+    if (risks.length > 0) {
+      sections.push({
+        heading: `Risks (${risks.length}):`,
+        items: risks,
+        maxItems: 8,
+        weight: 0.35,
+        includeSuggestionAction: false,
+      });
+    }
+    if (expandSuggestions) {
+      sections.push({
+        heading: `Design Suggestions (${suggestions.length}):`,
+        items: suggestions,
+        maxItems: 8,
+        weight: 0.3,
+        includeSuggestionAction: true,
+      });
+    }
+  }
 
-    const remainingForRisks = Math.max(220, bodyBudget - blockingSec.usedChars);
-    const riskSec = renderFindingSection(
-      `Risks (${risks.length}):`,
-      risks,
-      8,
-      remainingForRisks,
+  const totalWeight = sections.reduce((acc, s) => acc + s.weight, 0) || 1;
+  let remainingBudget = bodyBudget;
+  for (let idx = 0; idx < sections.length; idx++) {
+    const s = sections[idx];
+    const remainingWeight = sections
+      .slice(idx)
+      .reduce((acc, item) => acc + item.weight, 0);
+    const share =
+      idx === sections.length - 1
+        ? remainingBudget
+        : Math.max(
+            240,
+            Math.floor(remainingBudget * (s.weight / (remainingWeight || totalWeight))),
+          );
+    const rendered = renderFindingSection(
+      s.heading,
+      s.items,
+      s.maxItems,
+      share,
+      s.includeSuggestionAction,
     );
-    lines.push("", ...riskSec.lines);
-  } else if (blocking.length > 0) {
-    const blockingSec = renderFindingSection(
-      `Blocking Bugs (${blocking.length}):`,
-      blocking,
-      10,
-      bodyBudget,
-    );
-    lines.push("", ...blockingSec.lines);
-  } else if (risks.length > 0) {
-    const riskSec = renderFindingSection(
-      `Risks (${risks.length}):`,
-      risks,
-      10,
-      bodyBudget,
-    );
-    lines.push("", ...riskSec.lines);
+    lines.push("", ...rendered.lines);
+    remainingBudget = Math.max(200, remainingBudget - rendered.usedChars);
   }
 
   if (suggestionsFooter) {
@@ -1397,6 +1775,7 @@ function renderFindingSection(
   items: ReviewFinding[],
   maxItems: number,
   charBudget: number,
+  includeSuggestionAction = false,
 ): { lines: string[]; usedChars: number } {
   const lines: string[] = [heading];
   let usedChars = heading.length + 1;
@@ -1408,11 +1787,25 @@ function renderFindingSection(
     const f = items[i];
     const loc = formatLocation(f);
     const title = cleanCompactLine(f.title, 90);
-    const detail = cleanCompactLine(f.detail, 120);
-    const bullet =
-      detail && detail.toLowerCase() !== title.toLowerCase()
-        ? `- ${loc}${title} — ${detail}`
-        : `- ${loc}${title}`;
+    const detail = cleanCompactLine(f.detail, includeSuggestionAction ? 130 : 120);
+    const action =
+      includeSuggestionAction && f.suggestion
+        ? cleanCompactLine(f.suggestion, 100)
+        : "";
+
+    let body = "";
+    if (detail && detail.toLowerCase() !== title.toLowerCase()) {
+      body = detail;
+    }
+    if (
+      action &&
+      action.toLowerCase() !== title.toLowerCase() &&
+      action.toLowerCase() !== detail.toLowerCase()
+    ) {
+      body = body ? `${body} -> ${action}` : action;
+    }
+
+    const bullet = body ? `- ${loc}${title} — ${body}` : `- ${loc}${title}`;
 
     const hasMoreAfterThis = i + 1 < items.length;
     const needed = bullet.length + 1 + (hasMoreAfterThis ? overflowReserve : 0);

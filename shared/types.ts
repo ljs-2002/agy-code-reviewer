@@ -24,6 +24,8 @@ export type ExplorationBudgetPreset =
 
 export type ReviewMode = "deep" | "quick";
 
+export type ReviewType = "code" | "plan" | "advice";
+
 export type ReviewVerdict = "lgtm" | "approve_with_notes" | "changes_requested";
 
 export type FindingSeverity = "blocking" | "risk" | "suggestion";
@@ -114,6 +116,7 @@ export interface ReviewSummaryRecord {
   git_ref?: string;
   files?: string[];
   mode: ReviewMode;
+  review_type?: ReviewType;
   profile_id: string;
   profile_name: string;
   protocol: ApiProtocol;
@@ -181,6 +184,7 @@ export interface JobProgressRecord {
   git_ref?: string;
   files?: string[];
   mode: ReviewMode;
+  review_type?: ReviewType;
   profile_id: string;
   profile_name: string;
   protocol: ApiProtocol;

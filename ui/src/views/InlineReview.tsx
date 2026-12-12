@@ -5,6 +5,7 @@ import type {
   JobTraceSummary,
   ReviewDetailRecord,
   ReviewMode,
+  ReviewType,
   ReviewVerdict,
 } from "../../../shared/types";
 import { Spinner, useToast } from "../components/primitives";
@@ -15,6 +16,7 @@ export interface ReviewInput {
   repo_path: string;
   intent: string;
   mode?: string;
+  review_type?: string;
   focus?: string;
   profile?: string;
 }
@@ -33,6 +35,7 @@ export interface ReviewResultPayload {
   profile_name?: string;
   model?: string;
   mode?: ReviewMode | string;
+  review_type?: ReviewType | string;
   step?: number;
   max_steps?: number;
   max_duration_ms?: number;
@@ -53,6 +56,7 @@ interface CardSnapshot {
   review_id?: string;
   model: string;
   mode: ReviewMode;
+  review_type: ReviewType;
   started_at: string;
   elapsed_ms: number;
   /** Local monotonic performance.now() timestamp when elapsed_ms was synced (immune to remote server clock skew). */
@@ -81,12 +85,16 @@ function fromPayload(
 ): CardSnapshot {
   const now = new Date().toISOString();
   const perfNow = performance.now();
+  const rawType = payload?.review_type ?? input?.review_type;
+  const reviewType: ReviewType =
+    rawType === "plan" || rawType === "advice" ? rawType : "code";
   if (fallbackError) {
     return {
       status: "failed",
       job_id: payload?.job_id,
       model: payload?.model || "external-llm",
       mode: payload?.mode === "quick" || input?.mode === "quick" ? "quick" : "deep",
+      review_type: reviewType,
       started_at: payload?.started_at || now,
       elapsed_ms: payload?.elapsed_ms ?? 0,
       synced_perf_ms: perfNow,
@@ -110,6 +118,7 @@ function fromPayload(
       status: "running",
       model: input?.profile || "Cross Review",
       mode: input?.mode === "quick" ? "quick" : "deep",
+      review_type: reviewType,
       started_at: now,
       elapsed_ms: 0,
       synced_perf_ms: perfNow,
@@ -136,6 +145,7 @@ function fromPayload(
     review_id: payload.review_id,
     model: payload.model || input?.profile || "external-llm",
     mode: payload.mode === "quick" ? "quick" : "deep",
+    review_type: reviewType,
     started_at: payload.started_at || now,
     elapsed_ms: payload.elapsed_ms ?? payload.duration_ms ?? 0,
     synced_perf_ms: perfNow,
@@ -164,6 +174,10 @@ function fromJobRecord(job: JobProgressRecord): CardSnapshot {
     review_id: job.review_id,
     model: job.model,
     mode: job.mode,
+    review_type:
+      job.review_type === "plan" || job.review_type === "advice"
+        ? job.review_type
+        : "code",
     started_at: job.started_at,
     elapsed_ms: job.elapsed_ms,
     synced_perf_ms: performance.now(),
@@ -613,7 +627,13 @@ export function InlineReview({
         <header className="crc-head">
           <span className="crc-brand">
             <CrcLogoIcon />
-            <span className="crc-brand-name">Cross Review</span>
+            <span className="crc-brand-name">
+              {snap.review_type === "plan"
+                ? "Plan Review"
+                : snap.review_type === "advice"
+                  ? "Tech Advice"
+                  : "Cross Review"}
+            </span>
           </span>
           <span className="crc-meta">
             <span className="crc-meta-model">{snap.model}</span>
@@ -704,10 +724,14 @@ export function InlineReview({
                     size={13}
                   />
                   {isLgtm
-                    ? "LGTM"
+                    ? snap.review_type === "advice" && snap.suggestion_count > 0
+                      ? "建议已生成"
+                      : "LGTM"
                     : snap.verdict === "changes_requested" || isBlocking
                       ? "需要修改"
-                      : "通过（有备注）"}
+                      : snap.review_type === "advice"
+                        ? "建议已生成"
+                        : "通过（有备注）"}
                 </span>
                 <span
                   className="crc-counts"

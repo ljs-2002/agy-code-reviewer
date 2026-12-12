@@ -339,6 +339,10 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
       ? r.files.filter((x): x is string => typeof x === "string")
       : undefined,
     mode: r.mode === "quick" ? "quick" : "deep",
+    review_type:
+      r.review_type === "plan" || r.review_type === "advice"
+        ? r.review_type
+        : "code",
     profile_id: typeof r.profile_id === "string" ? r.profile_id : "",
     profile_name: typeof r.profile_name === "string" ? r.profile_name : "",
     protocol:
@@ -388,6 +392,7 @@ function toSummary(r: ReviewDetailRecord): ReviewSummaryRecord {
     git_ref: r.git_ref,
     files: r.files,
     mode: r.mode,
+    review_type: r.review_type ?? "code",
     profile_id: r.profile_id,
     profile_name: r.profile_name,
     protocol: r.protocol,
@@ -507,10 +512,17 @@ function cleanupLinkedTempReport(reportPath: string, reviewId: string): void {
 }
 
 function formatFullMarkdownReportFile(record: ReviewDetailRecord): string {
+  const typeLabel =
+    record.review_type === "plan"
+      ? "Plan Review"
+      : record.review_type === "advice"
+        ? "Technical Advice"
+        : "Code Review";
   const lines: string[] = [
-    `# Cross-Model Code Review Report`,
+    `# Cross-Model ${typeLabel} Report`,
     "",
     `- **Review ID**: \`${record.id}\``,
+    `- **Type**: \`${record.review_type ?? "code"}\``,
     `- **Verdict**: \`${record.verdict.toUpperCase()}\` (${record.blocking_count} blocking, ${record.risk_count} risk, ${record.suggestion_count} suggestion)`,
     `- **Created At**: ${record.created_at}`,
     `- **Profile / Model**: ${record.profile_name} (\`${record.model}\`, mode=\`${record.mode}\`)`,

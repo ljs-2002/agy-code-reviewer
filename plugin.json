@@ -1,7 +1,7 @@
 {
   "name": "code-reviewer",
   "displayName": "Code Reviewer",
-  "version": "1.2.5",
+  "version": "1.3.0",
   "description": "Independent cross-model code review powered by external LLM APIs (OpenAI Chat/Responses, Anthropic Messages, relays) with zero main-conversation context bloat.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

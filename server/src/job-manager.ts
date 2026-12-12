@@ -157,6 +157,7 @@ export class JobManager {
       git_ref: req.git_ref,
       files: req.files,
       mode: req.mode,
+      review_type: req.review_type ?? "code",
       profile_id: req.profile.id,
       profile_name: req.profile.name,
       protocol: req.profile.protocol,

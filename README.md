@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.2.5-10b981?style=flat-square" alt="Version 1.2.5" />
+    <img src="https://img.shields.io/badge/version-1.3.0-10b981?style=flat-square" alt="Version 1.3.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -34,6 +34,10 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
 ## Key Features
 
 - **Strict Pass-by-Reference (Zero Context Bloat)**: Source code and diffs never enter your main AGY conversation. Only the concise verdict, `file:line` issue list, `Review ID`, and on-demand local report path are returned.
+- **Three Review Types (`code` / `plan` / `advice`)**:
+  - `code` *(default)*: Code/diff bug & risk review.
+  - `plan`: Architecture, RFC, or implementation plan review grounded in the actual codebase.
+  - `advice`: Open-ended optimization, algorithm, or refactoring recommendations with concrete `[file:line]` proposals expanded directly in chat.
 - **Deep & Quick Review Modes**:
   - `deep` *(default)*: Multi-turn read-only Mini-Agent inside the MCP server equipped with 4 repo-sandboxed tools (`git_diff`, `read_file`, `grep_search`, `list_files`), parallel tool-call batching, duplicate-call loop guard, and a dedicated final synthesis turn.
   - `quick`: Single-turn fast review over the local diff and target files.
@@ -90,7 +94,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.2.5.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
+1. Download `code-reviewer-v1.3.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -117,7 +121,9 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 
 | Goal | Example Prompt |
 | :--- | :--- |
-| **Deep Cross-Review** *(default)* | `"Run a cross review on my current changes"` / `"用外部模型帮我做一次交叉审查"` |
+| **Deep Code Review** *(default)* | `"Run a cross review on my current changes"` / `"用外部模型帮我做一次交叉审查"` |
+| **Plan / Architecture Review** | `"Ask the external model to review this implementation plan against the codebase"` |
+| **Optimization / Tech Advice** | `"Ask the external model to inspect src/trainer.py and propose optimization ideas"` |
 | **Targeted Focus** | `"Run a cross review focusing on concurrency, error paths, and edge cases"` |
 | **Specific Files** | `"Cross-review src/auth/session.ts and src/api/client.ts with the external model"` |
 | **Git Commit Range** | `"Run an external cross review on HEAD~2..HEAD"` |
@@ -150,7 +156,7 @@ npm test            # Run full async MCP E2E & security regression suite (5 suit
 npm run pack        # Build, sync, and create release/code-reviewer-v<version>.zip
 ```
 
-Tagging a release (`git tag v1.2.5 && git push origin v1.2.5`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
+Tagging a release (`git tag v1.3.0 && git push origin v1.3.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
 
 See [UI_CONTRACT.md](UI_CONTRACT.md) for the MCP tool & UI bridge contract.
 

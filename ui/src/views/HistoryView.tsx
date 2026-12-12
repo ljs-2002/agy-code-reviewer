@@ -14,7 +14,7 @@ import {
 } from "../components/primitives";
 import { Icon } from "../icons";
 import { useBridge } from "../lib/bridge";
-import { VERDICT_META } from "../lib/meta";
+import { REVIEW_TYPE_META, VERDICT_META } from "../lib/meta";
 import { ReviewDetail } from "./ReviewDetail";
 
 const PAGE = 30;
@@ -472,6 +472,12 @@ function HistoryItem({
           <span className="mono truncate">{item.model}</span>
           <span className="sep">·</span>
           <span>{item.mode === "deep" ? "Deep" : "Quick"}</span>
+          {item.review_type && item.review_type !== "code" && (
+            <>
+              <span className="sep">·</span>
+              <span>{REVIEW_TYPE_META[item.review_type].short}</span>
+            </>
+          )}
         </div>
       </div>
       <div className="hitem-side">
@@ -479,7 +485,12 @@ function HistoryItem({
         <span className="hitem-counts">
           {item.blocking_count > 0 && <span className="mini tone-danger">{item.blocking_count}</span>}
           {item.risk_count > 0 && <span className="mini tone-warning">{item.risk_count}</span>}
-          {item.blocking_count === 0 && item.risk_count === 0 && <span className="mini-dim">{formatDuration(item.duration_ms)}</span>}
+          {item.blocking_count === 0 && item.risk_count === 0 && item.suggestion_count > 0 && (
+            <span className="mini tone-info">{item.suggestion_count}</span>
+          )}
+          {item.blocking_count === 0 && item.risk_count === 0 && item.suggestion_count === 0 && (
+            <span className="mini-dim">{formatDuration(item.duration_ms)}</span>
+          )}
         </span>
       </div>
       {!wide && <Icon name="chevronRight" size={14} className="dim" />}
