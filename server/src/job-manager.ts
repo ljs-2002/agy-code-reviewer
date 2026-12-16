@@ -7,6 +7,7 @@ import type {
 } from "../../shared/types.js";
 import {
   collectProfileSecrets,
+  DEFAULT_MAX_ROUNDS,
   redactSecrets,
   resolveEffectiveBudget,
 } from "./config-store.js";
@@ -146,6 +147,38 @@ export class JobManager {
     const jobId = `job_${crypto.randomBytes(5).toString("hex")}`;
     const budget = resolveEffectiveBudget(req.profile);
     const maxSteps = req.mode === "quick" ? 1 : budget.max_turns;
+    const existingSession = req.session_id
+      ? this.historyStore.getDetail(req.session_id)
+      : null;
+    if (req.session_id && !existingSession) {
+      throw new Error(
+        `Discussion session not found: ${req.session_id}`,
+      );
+    }
+    const isSessionMode =
+      req.review_type === "discuss" || Boolean(existingSession);
+    const effectiveType = isSessionMode
+      ? "discuss"
+      : (req.review_type ?? "code");
+    const nextRound = isSessionMode
+      ? (existingSession?.rounds?.length ?? (existingSession ? 1 : 0)) + 1
+      : undefined;
+    const configuredRounds = Math.max(
+      2,
+      Math.min(
+        12,
+        Math.round(
+          req.max_rounds ??
+            existingSession?.max_rounds ??
+            req.profile.default_max_rounds ??
+            DEFAULT_MAX_ROUNDS,
+        ),
+      ),
+    );
+    const effectiveMaxRounds =
+      isSessionMode && nextRound !== undefined
+        ? Math.max(configuredRounds, nextRound)
+        : undefined;
 
     const record: JobProgressRecord = {
       job_id: jobId,
@@ -157,7 +190,7 @@ export class JobManager {
       git_ref: req.git_ref,
       files: req.files,
       mode: req.mode,
-      review_type: req.review_type ?? "code",
+      review_type: effectiveType,
       profile_id: req.profile.id,
       profile_name: req.profile.name,
       protocol: req.profile.protocol,
@@ -169,7 +202,13 @@ export class JobManager {
       max_steps: maxSteps,
       max_duration_ms: req.mode === "quick" ? 0 : budget.max_duration_ms,
       budget_preset: budget.budget_preset,
-      current_action: "正在初始化审查任务…",
+      session_id: existingSession?.id,
+      round: nextRound,
+      max_rounds: effectiveMaxRounds,
+      current_action:
+        isSessionMode && nextRound && effectiveMaxRounds
+          ? `正在初始化第 ${nextRound}/${effectiveMaxRounds} 轮讨论…`
+          : "正在初始化审查任务…",
       recent_trace: [],
     };
 
@@ -249,6 +288,11 @@ export class JobManager {
         duration_ms: reviewRecord.duration_ms,
         turns: reviewRecord.turns,
         review_id: reviewRecord.id,
+        session_id: reviewRecord.session_id,
+        round: reviewRecord.round,
+        max_rounds: reviewRecord.max_rounds,
+        consensus_status: reviewRecord.consensus_status,
+        open_questions: reviewRecord.open_questions,
         report_path: reviewRecord.report_path,
         verdict: reviewRecord.verdict,
         summary: reviewRecord.summary,

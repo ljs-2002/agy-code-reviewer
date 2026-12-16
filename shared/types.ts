@@ -24,7 +24,16 @@ export type ExplorationBudgetPreset =
 
 export type ReviewMode = "deep" | "quick";
 
-export type ReviewType = "code" | "plan" | "advice";
+export type ReviewType = "code" | "plan" | "advice" | "discuss";
+
+export type DiscussionQuestionTarget = "technical" | "needs_user";
+
+export interface DiscussionQuestion {
+  target: DiscussionQuestionTarget;
+  question: string;
+}
+
+export type ConsensusStatus = "open" | "needs_reply" | "converged";
 
 export type ReviewVerdict = "lgtm" | "approve_with_notes" | "changes_requested";
 
@@ -49,6 +58,8 @@ export interface ProfileStored {
   max_turns?: number;
   /** Total wall-clock budget for a review job in ms; 0 means unlimited (manual cancel only). */
   max_duration_ms?: number;
+  /** Default round cap for multi-round discuss sessions (2..12, default 6). */
+  default_max_rounds?: number;
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -72,6 +83,7 @@ export interface ProfilePublic {
   budget_preset: ExplorationBudgetPreset;
   max_turns: number;
   max_duration_ms: number;
+  default_max_rounds: number;
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -131,6 +143,29 @@ export interface ReviewSummaryRecord {
   usage?: ReviewUsage;
   /** Local temporary Markdown report path for on-demand reading. */
   report_path?: string;
+  /** Multi-round discussion session metadata (present for discuss or continued sessions). */
+  session_id?: string;
+  round?: number;
+  max_rounds?: number;
+  consensus_status?: ConsensusStatus;
+  open_questions?: DiscussionQuestion[];
+}
+
+export interface DiscussionRoundRecord {
+  round: number;
+  created_at: string;
+  profile_name: string;
+  model: string;
+  user_message: string;
+  assistant_summary: string;
+  assistant_markdown: string;
+  findings: ReviewFinding[];
+  open_questions: DiscussionQuestion[];
+  consensus_status: ConsensusStatus;
+  inspected_files: string[];
+  turns: number;
+  duration_ms: number;
+  usage?: ReviewUsage;
 }
 
 export interface ReviewDetailRecord extends ReviewSummaryRecord {
@@ -138,6 +173,7 @@ export interface ReviewDetailRecord extends ReviewSummaryRecord {
   full_markdown: string;
   compact_text: string;
   tool_trace: ToolTraceEntry[];
+  rounds?: DiscussionRoundRecord[];
 }
 
 export interface ModelListItem {
@@ -202,6 +238,11 @@ export interface JobProgressRecord {
   current_action: string;
   recent_trace: JobTraceSummary[];
   review_id?: string;
+  session_id?: string;
+  round?: number;
+  max_rounds?: number;
+  consensus_status?: ConsensusStatus;
+  open_questions?: DiscussionQuestion[];
   report_path?: string;
   verdict?: ReviewVerdict;
   summary?: string;

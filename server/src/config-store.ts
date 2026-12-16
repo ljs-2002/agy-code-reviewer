@@ -17,6 +17,7 @@ export const DEFAULT_BUDGET_PRESET: Exclude<ExplorationBudgetPreset, "custom"> =
   "standard";
 export const DEFAULT_MAX_TURNS = 25;
 export const DEFAULT_MAX_DURATION_MS = 360_000; // 6 minutes
+export const DEFAULT_MAX_ROUNDS = 6;
 
 const SENSITIVE_HEADER_RE =
   /(auth|api[-_]?key|token|secret|cookie|password|credential)/i;
@@ -213,6 +214,11 @@ export function toPublicProfile(p: ProfileStored): ProfilePublic {
     budget_preset: budget.budget_preset,
     max_turns: budget.max_turns,
     max_duration_ms: budget.max_duration_ms,
+    default_max_rounds: clampInt(
+      p.default_max_rounds ?? DEFAULT_MAX_ROUNDS,
+      2,
+      12,
+    ),
     custom_headers: maskCustomHeaders(p.custom_headers),
     created_at: p.created_at,
     updated_at: p.updated_at,
@@ -236,6 +242,7 @@ export interface SaveProfileInput {
   budget_preset?: ExplorationBudgetPreset;
   max_turns?: number;
   max_duration_ms?: number;
+  default_max_rounds?: number;
   custom_headers?: Record<string, string>;
   set_active?: boolean;
 }
@@ -461,6 +468,13 @@ export class ConfigStore {
         budget_preset: budget.budget_preset,
         max_turns: budget.max_turns,
         max_duration_ms: budget.max_duration_ms,
+        default_max_rounds: clampInt(
+          input.default_max_rounds ??
+            existing.default_max_rounds ??
+            DEFAULT_MAX_ROUNDS,
+          2,
+          12,
+        ),
         custom_headers: sanitizedHeaders,
         updated_at: now,
       };
@@ -494,6 +508,11 @@ export class ConfigStore {
         budget_preset: budget.budget_preset,
         max_turns: budget.max_turns,
         max_duration_ms: budget.max_duration_ms,
+        default_max_rounds: clampInt(
+          input.default_max_rounds ?? DEFAULT_MAX_ROUNDS,
+          2,
+          12,
+        ),
         custom_headers: sanitizedHeaders,
         created_at: now,
         updated_at: now,

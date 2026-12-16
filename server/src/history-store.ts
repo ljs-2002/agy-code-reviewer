@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type {
+  ConsensusStatus,
+  DiscussionQuestion,
+  DiscussionRoundRecord,
   ReviewDetailRecord,
   ReviewSummaryRecord,
   ReviewVerdict,
@@ -39,13 +42,13 @@ export class HistoryStore {
     fs.mkdirSync(this.historyDir, { recursive: true, mode: 0o700 });
   }
 
-  generateId(): string {
+  generateId(prefix: "rev" | "ses" = "rev"): string {
     const ts = new Date()
       .toISOString()
       .replace(/[-:T.Z]/g, "")
       .slice(0, 14);
     const rand = crypto.randomBytes(3).toString("hex");
-    return `rev_${ts}_${rand}`;
+    return `${prefix}_${ts}_${rand}`;
   }
 
   private recordPath(id: string): string {
@@ -253,7 +256,7 @@ export class HistoryStore {
     if (fs.existsSync(this.fallbackReportsDir)) {
       try {
         for (const f of fs.readdirSync(this.fallbackReportsDir)) {
-          if (f.startsWith("rev_") && f.endsWith(".md")) {
+          if ((f.startsWith("rev_") || f.startsWith("ses_")) && f.endsWith(".md")) {
             try {
               fs.unlinkSync(path.join(this.fallbackReportsDir, f));
             } catch {
@@ -278,9 +281,13 @@ export class HistoryStore {
         try {
           const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as {
             review_id?: string;
+            session_id?: string;
             status?: string;
           };
-          if (parsed.review_id === reviewId && parsed.status !== "running") {
+          if (
+            (parsed.review_id === reviewId || parsed.session_id === reviewId) &&
+            parsed.status !== "running"
+          ) {
             fs.unlinkSync(full);
           }
         } catch {
@@ -340,7 +347,9 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
       : undefined,
     mode: r.mode === "quick" ? "quick" : "deep",
     review_type:
-      r.review_type === "plan" || r.review_type === "advice"
+      r.review_type === "plan" ||
+      r.review_type === "advice" ||
+      r.review_type === "discuss"
         ? r.review_type
         : "code",
     profile_id: typeof r.profile_id === "string" ? r.profile_id : "",
@@ -365,6 +374,17 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
       typeof r.report_path === "string" && r.report_path.trim()
         ? r.report_path.trim()
         : undefined,
+    session_id:
+      typeof r.session_id === "string" && r.session_id.trim()
+        ? r.session_id.trim()
+        : undefined,
+    round: typeof r.round === "number" && r.round > 0 ? Math.round(r.round) : undefined,
+    max_rounds:
+      typeof r.max_rounds === "number" && r.max_rounds > 0
+        ? Math.round(r.max_rounds)
+        : undefined,
+    consensus_status: sanitizeConsensusStatus(r.consensus_status),
+    open_questions: sanitizeOpenQuestions(r.open_questions),
     findings: Array.isArray(r.findings)
       ? (r.findings as ReviewDetailRecord["findings"])
       : [],
@@ -373,7 +393,29 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
     tool_trace: Array.isArray(r.tool_trace)
       ? (r.tool_trace as ReviewDetailRecord["tool_trace"])
       : [],
+    rounds: Array.isArray(r.rounds)
+      ? (r.rounds as DiscussionRoundRecord[])
+      : undefined,
   };
+}
+
+function sanitizeConsensusStatus(v: unknown): ConsensusStatus | undefined {
+  if (v === "open" || v === "needs_reply" || v === "converged") return v;
+  return undefined;
+}
+
+function sanitizeOpenQuestions(v: unknown): DiscussionQuestion[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: DiscussionQuestion[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const q = typeof obj.question === "string" ? obj.question.trim() : "";
+    if (!q) continue;
+    const target = obj.target === "needs_user" ? "needs_user" : "technical";
+    out.push({ target, question: q });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function toNonNegInt(v: unknown): number {
@@ -406,6 +448,11 @@ function toSummary(r: ReviewDetailRecord): ReviewSummaryRecord {
     duration_ms: r.duration_ms,
     usage: r.usage,
     report_path: r.report_path,
+    session_id: r.session_id,
+    round: r.round,
+    max_rounds: r.max_rounds,
+    consensus_status: r.consensus_status,
+    open_questions: r.open_questions,
   };
 }
 
@@ -441,7 +488,7 @@ function pruneOldTempReports(reportsDir: string, keep: number): void {
   try {
     const files = fs
       .readdirSync(reportsDir)
-      .filter((f) => f.startsWith("rev_") && f.endsWith(".md"))
+      .filter((f) => (f.startsWith("rev_") || f.startsWith("ses_")) && f.endsWith(".md"))
       .sort()
       .reverse();
     for (const stale of files.slice(keep)) {
@@ -513,23 +560,32 @@ function cleanupLinkedTempReport(reportPath: string, reviewId: string): void {
 
 function formatFullMarkdownReportFile(record: ReviewDetailRecord): string {
   const typeLabel =
-    record.review_type === "plan"
-      ? "Plan Review"
-      : record.review_type === "advice"
-        ? "Technical Advice"
-        : "Code Review";
+    record.review_type === "discuss"
+      ? "Discussion Session"
+      : record.review_type === "plan"
+        ? "Plan Review"
+        : record.review_type === "advice"
+          ? "Technical Advice"
+          : "Code Review";
   const lines: string[] = [
     `# Cross-Model ${typeLabel} Report`,
     "",
-    `- **Review ID**: \`${record.id}\``,
+    `- **ID**: \`${record.id}\``,
     `- **Type**: \`${record.review_type ?? "code"}\``,
+  ];
+  if (record.round && record.max_rounds) {
+    lines.push(
+      `- **Discussion Progress**: Round ${record.round}/${record.max_rounds} (\`${record.consensus_status ?? "open"}\`)`,
+    );
+  }
+  lines.push(
     `- **Verdict**: \`${record.verdict.toUpperCase()}\` (${record.blocking_count} blocking, ${record.risk_count} risk, ${record.suggestion_count} suggestion)`,
     `- **Created At**: ${record.created_at}`,
     `- **Profile / Model**: ${record.profile_name} (\`${record.model}\`, mode=\`${record.mode}\`)`,
     `- **Turns / Duration**: ${record.turns} turns · ${(record.duration_ms / 1000).toFixed(1)}s`,
     `- **Repository**: \`${record.repo_path}\``,
-    `- **Intent**: ${record.intent}`,
-  ];
+    `- **Topic / Intent**: ${record.intent}`,
+  );
   if (record.focus) {
     lines.push(`- **Focus**: ${record.focus}`);
   }
@@ -540,6 +596,48 @@ function formatFullMarkdownReportFile(record: ReviewDetailRecord): string {
     lines.push(`- **Target Files**: ${record.files.map((f) => `\`${f}\``).join(", ")}`);
   }
   lines.push("", "---");
+
+  // Multi-round evolving session transcript: Round 1 -> Round N
+  if (record.rounds && record.rounds.length > 0) {
+    for (const r of record.rounds) {
+      lines.push(
+        "",
+        `## Round ${r.round}${record.max_rounds ? ` / ${record.max_rounds}` : ""} · ${r.profile_name} (\`${r.model}\`) · \`${r.consensus_status}\``,
+        "",
+        `### Partner (AGY) Input`,
+        "",
+        r.user_message.trim(),
+        "",
+        `### External Model Response`,
+        "",
+        r.assistant_summary.trim(),
+      );
+      if (r.findings.length > 0) {
+        lines.push("", `#### Key Points & Proposals (${r.findings.length})`, "");
+        for (const f of r.findings) {
+          const loc = f.file
+            ? ` (\`${f.file}${f.line !== undefined ? `:${f.line}` : ""}\`)`
+            : "";
+          lines.push(`- **[${f.severity.toUpperCase()}] ${f.title}**${loc}: ${f.detail}`);
+          if (f.suggestion && f.suggestion !== f.detail) {
+            lines.push(`  - **Proposal**: ${f.suggestion}`);
+          }
+        }
+      }
+      if (r.open_questions.length > 0) {
+        lines.push("", `#### Open Questions`, "");
+        for (const q of r.open_questions) {
+          const tag = q.target === "needs_user" ? "[Needs User Decision]" : "[Technical]";
+          lines.push(`- ${tag} ${q.question}`);
+        }
+      }
+      if (r.assistant_markdown.trim()) {
+        lines.push("", `#### Detailed Notes`, "", r.assistant_markdown.trim());
+      }
+      lines.push("", "---");
+    }
+    return lines.join("\n") + "\n";
+  }
 
   // Always include a structured Findings section pairing every finding with its exact file:line path
   if (

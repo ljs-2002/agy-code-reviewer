@@ -14,7 +14,7 @@ import {
 } from "../components/primitives";
 import { Icon } from "../icons";
 import { useBridge } from "../lib/bridge";
-import { REVIEW_TYPE_META, VERDICT_META } from "../lib/meta";
+import { CONSENSUS_META, REVIEW_TYPE_META, VERDICT_META } from "../lib/meta";
 import { ReviewDetail } from "./ReviewDetail";
 
 const PAGE = 30;
@@ -475,7 +475,16 @@ function HistoryItem({
           {item.review_type && item.review_type !== "code" && (
             <>
               <span className="sep">·</span>
-              <span>{REVIEW_TYPE_META[item.review_type].short}</span>
+              <span>
+                {REVIEW_TYPE_META[item.review_type].short}
+                {item.round && item.max_rounds ? ` ${item.round}/${item.max_rounds}` : ""}
+              </span>
+            </>
+          )}
+          {item.consensus_status && (
+            <>
+              <span className="sep">·</span>
+              <span>{CONSENSUS_META[item.consensus_status].label}</span>
             </>
           )}
         </div>

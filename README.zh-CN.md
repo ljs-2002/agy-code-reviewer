@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.3.0-10b981?style=flat-square" alt="Version 1.3.0" />
+    <img src="https://img.shields.io/badge/version-1.4.0-10b981?style=flat-square" alt="Version 1.4.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -34,10 +34,11 @@
 ## 核心特性
 
 - **严格传引用（零主对话上下文膨胀）**：源码与 diff 全程留在 MCP Server 内部处理；主对话只拿精简结论、`[file:line]` 问题清单、`Review ID` 以及按需读取的本地完整报告路径。
-- **三种任务类型（代码审查 / 方案审查 / 技术建议）**：
+- **四种协作模式（代码审查 / 方案审查 / 技术建议 / 多轮讨论）**：
   - `code` *（默认）*：代码 / diff 的 Bug 与风险核查。
   - `plan`：对照真实代码库审查架构方案、设计文档或重构计划。
   - `advice`：面向算法优化、性能调优或重构思路提出带精确 `[file:line]` 的可执行建议，并直接展开返回给主对话。
+  - `discuss` *（+ 通用 `session_id` 追问续聊）*：主模型与外部模型的**回合制双向讨论**（默认 6 轮可在配置档/单次自定义，双边显式剩余轮次倒计时与软收敛提醒，折叠旧轮原始工具输出不爆窗，区分 `[技术探讨]` 与 `[需用户拍板]` 问题，单会话演进式长报告 + UI「讨论过程」时间线 Tab）；也能对任意已有审查结果用 `session_id` 直接追问辩论。
 - **Deep / Quick 双审查模式**：
   - `deep` *（默认）*：MCP 内置多轮只读 Mini-Agent，配备 4 个仓库沙箱工具（`git_diff`、`read_file`、`grep_search`、`list_files`），支持单轮并行工具批处理、重复调用防循环与独立最终汇总轮。
   - `quick`：单轮快速核查当前 diff 与目标文件。
@@ -52,15 +53,15 @@
 
 ## 界面预览
 
-### 审查历史、问题发现与精确 `file:line` 路径索引
-跨仓库统一管理所有历史审查，支持在「发现」「完整报告（顶部附带各问题对应文件路径一览）」「工具轨迹」间切换，一键复制位置路径，并支持多选批量删除与一键清空。
+### 审查历史、问题发现与多轮讨论时间线
+跨仓库统一管理所有历史审查与多轮讨论会话，支持在「发现」「讨论过程（N 轮）」「完整报告（顶部附带各问题对应文件路径一览）」「工具轨迹」间切换，一键复制位置路径，并支持多选批量删除与一键清空。
 
 <div align="center">
   <img src="assets/screenshot-history.png" width="960" alt="审查历史与完整报告详情页" />
 </div>
 
-### 多协议 API 配置档与探索预算管理
-独立配置 OpenAI Chat、OpenAI Responses 或 Anthropic Messages 协议、思考强度、Fast 模式、探索预算及 HTTP/SOCKS5 代理，内置模型列表拉取与连通性测试。
+### 多协议 API 配置档、探索预算与讨论上限
+独立配置 OpenAI Chat、OpenAI Responses 或 Anthropic Messages 协议、思考强度、Fast 模式、探索预算、默认多轮讨论上限（`2–12` 轮）及 HTTP/SOCKS5 代理，内置模型列表拉取与连通性测试。
 
 <div align="center">
   <img src="assets/screenshot-profiles.png" width="960" alt="API 配置档与预算管理页" />
@@ -73,14 +74,15 @@
 ```mermaid
 flowchart LR
   U["用户在 Antigravity 对话中显式触发"] --> AGY["Antigravity 主模型"]
-  AGY -->|"cross_review(repo_path, intent)"| MCP["本地 MCP Server (Node.js)"]
+  AGY -->|"cross_review(repo_path, intent, review_type, session_id)"| MCP["本地 MCP Server (Node.js)"]
   MCP -->|"<1s 返回 running + wait_command"| AGY
   AGY -.->|"后台静默等待 wait_job.py"| MCP
   MCP -->|"只读沙箱: git_diff / read_file / grep / list"| REPO["目标 Git 仓库"]
   MCP <-->|"SSE 流式传输 + 5s/10s/15s 自动重连"| LLM["外部模型 API"]
-  MCP -->|"完整 .md 长报告 (自动 .gitignore)"| REPORT["<repo>/.code-reviewer/reports/*.md"]
-  MCP -->|"精简结论 + [file:line] + Review ID"| AGY
-  AGY -->|"show_review_result(review_id)"| CARD["对话内永久保留的结果卡片"]
+  MCP -->|"完整 / 演进式 .md 长报告 (自动 .gitignore)"| REPORT["<repo>/.code-reviewer/reports/*.md"]
+  MCP -->|"精简结论 / 本轮增量 + 开放问题"| AGY
+  AGY -.->|"技术问题自动续聊 (session_id)"| MCP
+  AGY -->|"show_review_result(review_id / session_id)"| CARD["对话内永久保留的结果卡片"]
 ```
 
 ---
@@ -94,7 +96,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.3.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.4.0.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -117,13 +119,15 @@ npm run build
 
 ## 对话触发方式
 
-根据插件规则（[rules/AGENTS.md](rules/AGENTS.md)），日常编码时**绝不会自动误触发**，只在你明确要求外部模型核查/交叉审查时调用：
+根据插件规则（[rules/AGENTS.md](rules/AGENTS.md)），日常编码时**绝不会自动误触发**，只在你明确要求外部模型核查、提建议或多轮讨论时调用：
 
 | 使用场景 | 对话示例 |
 | :--- | :--- |
 | **深度代码审查** *（默认）* | `"用外部模型帮我核查一下当前改动"` / `"做一次交叉审查"` |
 | **方案 / 架构审查** | `"让外部模型对照现有代码审查一下这个重构方案"` |
 | **优化 / 技术建议** | `"让外部模型读一下训练模块，提出具体的算法/性能优化建议"` |
+| **多轮双模型共创讨论** | `"和外部模型多轮讨论一下这个方法的架构设计，聊收敛后给我最终方案"` |
+| **基于已有审查继续追问** | `"接着 rev_... 继续和外部模型讨论，反驳一下第 2 条建议的假设"` |
 | **指定审查重点** | `"做一次交叉审查，重点看并发竞争、错误路径和边界条件"` |
 | **指定文件范围** | `"用外部模型交叉审查 src/auth/session.ts 和 src/api/client.ts"` |
 | **审查历史提交区间** | `"用外部模型对 HEAD~2..HEAD 做一次交叉审查"` |
@@ -152,11 +156,11 @@ npm run build
 npm run typecheck   # 服务端与前端 TypeScript 严格检查
 npm run dev:ui      # 启动带内置 Mock 数据的前端独立预览
 npm run build       # 构建 dist/server.cjs + dist/ui.html 并同步到本机 AGY 插件目录
-npm test            # 运行全部 5 组异步 MCP E2E 与安全回归测试
+npm test            # 运行全部 7 组异步 MCP E2E 与安全回归测试
 npm run pack        # 构建、同步并打包 release/code-reviewer-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v1.3.0 && git push origin v1.3.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+推送版本标签（例如 `git tag v1.4.0 && git push origin v1.4.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 前后端接口契约详见 [UI_CONTRACT.md](UI_CONTRACT.md)。
 

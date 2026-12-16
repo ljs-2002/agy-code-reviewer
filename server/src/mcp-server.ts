@@ -49,7 +49,7 @@ const BudgetPresetEnum = z.enum([
   "custom",
 ]);
 const ReviewModeEnum = z.enum(["deep", "quick"]);
-const ReviewTypeEnum = z.enum(["code", "plan", "advice"]);
+const ReviewTypeEnum = z.enum(["code", "plan", "advice", "discuss"]);
 const VerdictEnum = z.enum([
   "lgtm",
   "approve_with_notes",
@@ -82,7 +82,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   const server = new McpServer(
     {
       name: "code-reviewer",
-      version: "1.3.0",
+      version: "1.4.0",
     },
     {
       capabilities: {
@@ -177,9 +177,9 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   server.registerTool(
     "cross_review",
     {
-      title: "Cross-Model Code / Plan Review & Advice",
+      title: "Cross-Model Review, Advice & Multi-Round Discussion",
       description:
-        "Start an independent background review or technical consultation using the configured external LLM API. Supports code/diff review (review_type='code'), architecture/implementation plan review (review_type='plan'), and open-ended optimization/algorithm/refactoring advice (review_type='advice'). PASS-BY-REFERENCE ONLY: pass only repo_path, concise intent/question, and optional review_type/focus/files/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and a wait_command to execute in background via run_command (WaitMsBeforeAsync=500).",
+        "Start an independent background review, technical consultation, or multi-round two-way discussion using the configured external LLM API. Supports code/diff review ('code'), plan/architecture review ('plan'), optimization/design advice ('advice'), and multi-round collaborative discussion ('discuss' or continuing any prior review via session_id). PASS-BY-REFERENCE ONLY: pass only repo_path, concise intent/reply, and optional review_type/session_id/max_rounds/focus/files/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and wait_command.",
       inputSchema: {
         repo_path: z
           .string()
@@ -221,7 +221,23 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         review_type: ReviewTypeEnum.optional()
           .default("code")
           .describe(
-            "'code' (default): code/diff bug & risk review. 'plan': review a design/architecture/implementation plan against the real codebase. 'advice': propose concrete optimization, algorithm, or refactoring recommendations grounded in the codebase.",
+            "'code' (default): code/diff bug & risk review. 'plan': review a design/architecture/implementation plan against the real codebase. 'advice': propose optimization/algorithm/refactoring recommendations. 'discuss': start or continue a multi-round two-way design discussion with round budget countdown & open questions.",
+          ),
+        session_id: z
+          .string()
+          .max(120)
+          .optional()
+          .describe(
+            "Optional existing session_id (ses_...) or prior review_id (rev_...) to continue in the next round of a multi-round discussion (preserves prior arguments/positions with folded tool history).",
+          ),
+        max_rounds: z
+          .number()
+          .int()
+          .min(2)
+          .max(12)
+          .optional()
+          .describe(
+            "Optional round limit (2..12) for a multi-round discussion session. Defaults to the active profile's default_max_rounds (6).",
           ),
         profile: z
           .string()
@@ -270,6 +286,8 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           git_ref: args.git_ref,
           mode: args.mode ?? "deep",
           review_type: args.review_type ?? "code",
+          session_id: args.session_id,
+          max_rounds: args.max_rounds,
           profile,
         });
 
@@ -286,6 +304,9 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           profile_name: job.profile_name,
           mode: job.mode,
           review_type: job.review_type ?? "code",
+          session_id: job.session_id,
+          round: job.round,
+          max_rounds: job.max_rounds,
           step: job.step,
           max_steps: job.max_steps,
           max_duration_ms: job.max_duration_ms,
@@ -334,7 +355,11 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         review_id: z
           .string()
           .optional()
-          .describe("Review ID (e.g. rev_...) returned by wait_job.py."),
+          .describe("Review ID (rev_...) or Session ID (ses_...) returned by wait_job.py."),
+        session_id: z
+          .string()
+          .optional()
+          .describe("Alias for review_id when showing a completed or paused discussion session (ses_...)."),
         job_id: z
           .string()
           .optional()
@@ -347,13 +372,19 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
       },
     },
     async (args) => {
-      if (args.review_id) {
-        const rec = historyStore.getDetail(args.review_id);
+      const targetReviewId = args.review_id || args.session_id;
+      if (targetReviewId) {
+        const rec = historyStore.getDetail(targetReviewId);
         if (rec) {
           const structured = {
             view: "review_result",
             status: "done",
             review_id: rec.id,
+            session_id: rec.session_id,
+            round: rec.round,
+            max_rounds: rec.max_rounds,
+            consensus_status: rec.consensus_status,
+            open_questions: rec.open_questions,
             report_path: rec.report_path,
             job_id: args.job_id,
             verdict: rec.verdict,
@@ -373,7 +404,9 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             content: [
               {
                 type: "text",
-                text: `Displayed review card for ${rec.id} (${rec.verdict.toUpperCase()}: ${rec.blocking_count} blocking, ${rec.risk_count} risk, ${rec.suggestion_count} suggestion).`,
+                text: rec.session_id
+                  ? `Displayed discussion card for ${rec.id} (Round ${rec.round ?? 1}/${rec.max_rounds ?? 6}, status: ${rec.consensus_status ?? "open"}).`
+                  : `Displayed review card for ${rec.id} (${rec.verdict.toUpperCase()}: ${rec.blocking_count} blocking, ${rec.risk_count} risk, ${rec.suggestion_count} suggestion).`,
               },
             ],
             structuredContent: structured,
@@ -389,6 +422,11 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             status: job.status,
             job_id: job.job_id,
             review_id: job.review_id,
+            session_id: job.session_id,
+            round: job.round,
+            max_rounds: job.max_rounds,
+            consensus_status: job.consensus_status,
+            open_questions: job.open_questions,
             report_path: job.report_path,
             verdict: job.verdict,
             summary: job.summary,
@@ -551,6 +589,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         budget_preset: BudgetPresetEnum.optional(),
         max_turns: z.number().int().min(0).max(200).optional(),
         max_duration_ms: z.number().int().min(0).max(3600000).optional(),
+        default_max_rounds: z.number().int().min(2).max(12).optional(),
         custom_headers: z.record(z.string(), z.string()).optional(),
         set_active: z.boolean().optional(),
       },

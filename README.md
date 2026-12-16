@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.3.0-10b981?style=flat-square" alt="Version 1.3.0" />
+    <img src="https://img.shields.io/badge/version-1.4.0-10b981?style=flat-square" alt="Version 1.4.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -34,10 +34,11 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
 ## Key Features
 
 - **Strict Pass-by-Reference (Zero Context Bloat)**: Source code and diffs never enter your main AGY conversation. Only the concise verdict, `file:line` issue list, `Review ID`, and on-demand local report path are returned.
-- **Three Review Types (`code` / `plan` / `advice`)**:
+- **Four Collaboration Modes (`code` / `plan` / `advice` / `discuss`)**:
   - `code` *(default)*: Code/diff bug & risk review.
   - `plan`: Architecture, RFC, or implementation plan review grounded in the actual codebase.
   - `advice`: Open-ended optimization, algorithm, or refactoring recommendations with concrete `[file:line]` proposals expanded directly in chat.
+  - `discuss` *(+ universal `session_id` follow-up)*: Turn-based **multi-round two-way discussion** between AGY and the external model (configurable round cap, default 6 rounds, explicit countdown on both sides, folded cross-round tool memory, `[Technical]` vs `[Needs User Decision]` open questions, single evolving `.md` transcript, and a threaded **Discussion Timeline** tab in UI). You can also continue *any* prior `code`/`plan`/`advice` review into a debate via `session_id`.
 - **Deep & Quick Review Modes**:
   - `deep` *(default)*: Multi-turn read-only Mini-Agent inside the MCP server equipped with 4 repo-sandboxed tools (`git_diff`, `read_file`, `grep_search`, `list_files`), parallel tool-call batching, duplicate-call loop guard, and a dedicated final synthesis turn.
   - `quick`: Single-turn fast review over the local diff and target files.
@@ -52,15 +53,15 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
 
 ## UI Showcase
 
-### Review History, Findings & Exact `file:line` Index
-Inspect past reviews across repositories, copy exact `file:line` ranges with one click, switch between structured **Findings**, **Full Report** (with paired issue-to-path index), and **Tool Trace**, or batch-delete old reports and temporary files.
+### Review History, Findings & Discussion Timeline
+Inspect past reviews and multi-round discussion sessions across repositories, copy exact `file:line` ranges with one click, switch between structured **Findings**, threaded **Discussion Timeline (N rounds)**, **Full Report** (with paired issue-to-path index), and **Tool Trace**, or batch-delete old reports and temporary files.
 
 <div align="center">
   <img src="assets/screenshot-history.png" width="960" alt="Code Reviewer history and report detail view" />
 </div>
 
-### Multi-Protocol API Profiles & Exploration Budgets
-Configure OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints, reasoning effort, Fast mode, exploration budgets, and custom HTTP/SOCKS5 proxies with live model fetching and connection testing.
+### Multi-Protocol API Profiles, Exploration & Discussion Budgets
+Configure OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints, reasoning effort, Fast mode, exploration budgets, default multi-round discussion cap (`2–12` rounds), and custom HTTP/SOCKS5 proxies with live model fetching and connection testing.
 
 <div align="center">
   <img src="assets/screenshot-profiles.png" width="960" alt="Code Reviewer API profile settings view" />
@@ -72,15 +73,16 @@ Configure OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints, reason
 
 ```mermaid
 flowchart LR
-  U["User in Antigravity Chat"] -->|"Explicit review prompt"| AGY["Antigravity Agent"]
-  AGY -->|"cross_review(repo_path, intent)"| MCP["Local MCP Server (Node.js)"]
+  U["User in Antigravity Chat"] -->|"Explicit review / discuss prompt"| AGY["Antigravity Agent"]
+  AGY -->|"cross_review(repo_path, intent, review_type, session_id)"| MCP["Local MCP Server (Node.js)"]
   MCP -->|"<1s status: running + wait_command"| AGY
   AGY -.->|"Background wait_job.py"| MCP
   MCP -->|"Read-only sandbox: git_diff / read_file / grep / list"| REPO["Target Git Repository"]
   MCP <-->|"SSE Stream + Auto-Retry"| LLM["External LLM API"]
-  MCP -->|"Full .md report (git-ignored)"| REPORT["<repo>/.code-reviewer/reports/*.md"]
-  MCP -->|"Compact verdict + file:line + Review ID"| AGY
-  AGY -->|"show_review_result(review_id)"| CARD["Persistent Inline Result Card"]
+  MCP -->|"Full / Evolving .md report (git-ignored)"| REPORT["<repo>/.code-reviewer/reports/*.md"]
+  MCP -->|"Compact verdict / round delta + Open Questions"| AGY
+  AGY -.->|"Auto-continue technical turns (session_id)"| MCP
+  AGY -->|"show_review_result(review_id / session_id)"| CARD["Persistent Inline Result Card"]
 ```
 
 ---
@@ -94,7 +96,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.3.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
+1. Download `code-reviewer-v1.4.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -117,13 +119,15 @@ npm run build
 
 ## Usage
 
-By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automatically** during routine coding — it runs only when you explicitly ask for an external/cross-model review:
+By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automatically** during routine coding — it runs only when you explicitly ask for an external review, design advice, or multi-round discussion:
 
 | Goal | Example Prompt |
 | :--- | :--- |
 | **Deep Code Review** *(default)* | `"Run a cross review on my current changes"` / `"用外部模型帮我做一次交叉审查"` |
 | **Plan / Architecture Review** | `"Ask the external model to review this implementation plan against the codebase"` |
 | **Optimization / Tech Advice** | `"Ask the external model to inspect src/trainer.py and propose optimization ideas"` |
+| **Multi-Round Co-Design** | `"Discuss this method's design with the external model until you converge (up to 6 rounds)"` |
+| **Follow-Up on Any Review** | `"Continue debating rev_... with the external model — push back on finding #2"` |
 | **Targeted Focus** | `"Run a cross review focusing on concurrency, error paths, and edge cases"` |
 | **Specific Files** | `"Cross-review src/auth/session.ts and src/api/client.ts with the external model"` |
 | **Git Commit Range** | `"Run an external cross review on HEAD~2..HEAD"` |
@@ -152,11 +156,11 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 npm run typecheck   # TypeScript check for server & UI
 npm run dev:ui      # Launch standalone UI preview with built-in mock backend
 npm run build       # Build dist/server.cjs + dist/ui.html and sync to local AGY plugins
-npm test            # Run full async MCP E2E & security regression suite (5 suites)
+npm test            # Run full async MCP E2E & security regression suite (7 suites)
 npm run pack        # Build, sync, and create release/code-reviewer-v<version>.zip
 ```
 
-Tagging a release (`git tag v1.3.0 && git push origin v1.3.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
+Tagging a release (`git tag v1.4.0 && git push origin v1.4.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
 
 See [UI_CONTRACT.md](UI_CONTRACT.md) for the MCP tool & UI bridge contract.
 

@@ -13,9 +13,9 @@ import {
   useToast,
 } from "../components/primitives";
 import { Icon } from "../icons";
-import { REVIEW_TYPE_META, SEVERITY_META, VERDICT_META, protocolMeta } from "../lib/meta";
+import { CONSENSUS_META, REVIEW_TYPE_META, SEVERITY_META, VERDICT_META, protocolMeta } from "../lib/meta";
 
-type DetailTab = "findings" | "report" | "trace";
+type DetailTab = "discussion" | "findings" | "report" | "trace";
 
 export function ReviewDetail({
   record,
@@ -29,15 +29,23 @@ export function ReviewDetail({
   compact?: boolean;
 }) {
   const toast = useToast();
-  const [tab, setTab] = useState<DetailTab>(record.findings.length ? "findings" : "report");
+  const hasRounds = Boolean(record.rounds && record.rounds.length > 0);
+  const [tab, setTab] = useState<DetailTab>(
+    hasRounds ? "discussion" : record.findings.length ? "findings" : "report",
+  );
   const v = VERDICT_META[record.verdict];
   const rType = REVIEW_TYPE_META[record.review_type ?? "code"];
+  const consensusMeta = record.consensus_status
+    ? CONSENSUS_META[record.consensus_status]
+    : null;
   const verdictText =
-    record.review_type === "advice" &&
-    record.verdict !== "changes_requested" &&
-    record.suggestion_count > 0
-      ? "建议已生成"
-      : v.label;
+    record.review_type === "discuss" && consensusMeta
+      ? `${consensusMeta.label}${record.round && record.max_rounds ? ` · ${record.round}/${record.max_rounds} 轮` : ""}`
+      : record.review_type === "advice" &&
+          record.verdict !== "changes_requested" &&
+          record.suggestion_count > 0
+        ? "建议已生成"
+        : v.label;
 
   const grouped = useMemo(() => {
     const order: FindingSeverity[] = ["blocking", "risk", "suggestion"];
@@ -181,12 +189,107 @@ export function ReviewDetail({
           value={tab}
           onChange={setTab}
           options={[
+            ...(hasRounds
+              ? [
+                  {
+                    value: "discussion" as DetailTab,
+                    label: (
+                      <>
+                        讨论过程 <span className="count">{record.rounds!.length}</span>
+                      </>
+                    ),
+                  },
+                ]
+              : []),
             { value: "findings", label: <>发现 <span className="count">{record.findings.length}</span></> },
             { value: "report", label: "完整报告" },
             { value: "trace", label: <>工具轨迹 <span className="count">{record.tool_trace.length}</span></> },
           ]}
         />
       </div>
+
+      {tab === "discussion" && hasRounds && (
+        <div className="thread">
+          {record.rounds!.map((r) => {
+            const cMeta = CONSENSUS_META[r.consensus_status];
+            return (
+              <div key={r.round} className="round-card">
+                <div className="round-head">
+                  <span className="round-badge mono">
+                    Round {r.round}
+                    {record.max_rounds ? `/${record.max_rounds}` : ""}
+                  </span>
+                  <span className="round-model mono">{r.model}</span>
+                  <Badge tone={cMeta.tone}>{cMeta.label}</Badge>
+                  <span className="round-time mono">
+                    {r.turns} 轮探索 · {formatDuration(r.duration_ms)}
+                  </span>
+                </div>
+
+                <div className="round-msg round-msg--agy">
+                  <div className="round-role">主模型 (AGY)</div>
+                  <div className="round-text">{r.user_message}</div>
+                </div>
+
+                <div className="round-msg round-msg--ext">
+                  <div className="round-role">外部模型 · {r.profile_name}</div>
+                  <div className="round-text">{r.assistant_summary}</div>
+                  {r.findings.length > 0 && (
+                    <div className="round-points">
+                      {r.findings.map((f, idx) => {
+                        const loc = f.file
+                          ? `${f.file}${f.line !== undefined ? `:${f.line}` : ""}`
+                          : null;
+                        return (
+                          <div key={idx} className="round-point">
+                            <span className={`report-loc-sev tone-${SEVERITY_META[f.severity].tone}`}>
+                              {SEVERITY_META[f.severity].label}
+                            </span>
+                            <div className="round-point-body">
+                              <div className="round-point-head">
+                                <span className="round-point-title">{f.title}</span>
+                                {loc && (
+                                  <button
+                                    type="button"
+                                    className={`loc mono tone-loc-${f.severity}`}
+                                    onClick={async () =>
+                                      toast((await copyText(loc)) ? `已复制 ${loc}` : "复制失败")
+                                    }
+                                  >
+                                    <Icon name="file" size={11} />
+                                    {loc}
+                                  </button>
+                                )}
+                              </div>
+                              {f.detail && <div className="round-point-detail">{f.detail}</div>}
+                              {f.suggestion && f.suggestion !== f.detail && (
+                                <div className="round-point-sug">→ {f.suggestion}</div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {r.open_questions.length > 0 && (
+                    <div className="round-questions">
+                      <div className="round-q-title">待回复问题 / 质疑</div>
+                      {r.open_questions.map((q, idx) => (
+                        <div key={idx} className="round-q-item">
+                          <Badge tone={q.target === "needs_user" ? "warning" : "info"}>
+                            {q.target === "needs_user" ? "需用户拍板" : "技术探讨"}
+                          </Badge>
+                          <span>{q.question}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {tab === "findings" &&
         (grouped.length === 0 ? (

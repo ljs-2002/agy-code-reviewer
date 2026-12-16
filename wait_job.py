@@ -121,10 +121,13 @@ def main() -> int:
         if status == "done":
             compact = data.get("compact_text")
             review_id = str(data.get("review_id") or "").strip()
+            session_id = str(data.get("session_id") or "").strip()
             report_path = str(data.get("report_path") or "").strip()
             if isinstance(compact, str) and compact.strip():
                 text = compact.strip()
-                if review_id and review_id not in text:
+                if session_id and session_id not in text:
+                    text += f"\nSession: {session_id}"
+                elif review_id and review_id not in text:
                     text += f"\nReview ID: {review_id}"
                 if report_path and report_path.replace("\\", "/") not in text.replace("\\", "/"):
                     text += f"\nFull Report: {report_path.replace(chr(92), '/')}"
@@ -132,7 +135,7 @@ def main() -> int:
             else:
                 verdict = str(data.get("verdict", "done")).upper()
                 summary = data.get("summary", "")
-                out = [f"Verdict: {verdict}", f"Review ID: {review_id}"]
+                out = [f"Verdict: {verdict}", f"Review ID: {session_id or review_id}"]
                 if report_path:
                     out.append(f"Full Report: {report_path.replace(chr(92), '/')}")
                 out.append(f"Summary: {summary}")

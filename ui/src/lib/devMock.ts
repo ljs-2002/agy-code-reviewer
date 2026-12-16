@@ -31,6 +31,7 @@ function pub(p: ProfileStored): ProfilePublic {
     budget_preset: p.budget_preset ?? "standard",
     max_turns: p.max_turns ?? 25,
     max_duration_ms: p.max_duration_ms ?? 360000,
+    default_max_rounds: p.default_max_rounds ?? 6,
   };
 }
 

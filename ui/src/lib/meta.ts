@@ -1,5 +1,6 @@
 import type {
   ApiProtocol,
+  ConsensusStatus,
   ExplorationBudgetPreset,
   FindingSeverity,
   ProxyMode,
@@ -154,4 +155,19 @@ export const REVIEW_TYPE_META: Record<
     cardTitle: "Tech Advice",
     intentLabel: "目标 / 咨询问题",
   },
+  discuss: {
+    label: "多轮讨论",
+    short: "讨论",
+    cardTitle: "Cross Discussion",
+    intentLabel: "讨论议题",
+  },
+};
+
+export const CONSENSUS_META: Record<
+  ConsensusStatus,
+  { label: string; tone: Tone; icon: IconName }
+> = {
+  open: { label: "讨论中", tone: "info", icon: "circleDot" },
+  needs_reply: { label: "待回复", tone: "warning", icon: "alert" },
+  converged: { label: "已收敛", tone: "success", icon: "circleCheck" },
 };

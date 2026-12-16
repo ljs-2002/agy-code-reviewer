@@ -1489,3 +1489,229 @@ test("Plan & Advice Modes + Robust Detail Parser: expands recommendations in com
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Multi-Round Discussion Session: round countdown, open_questions, folded memory, single evolving transcript, and unified cleanup", async () => {
+  const capturedBodies = [];
+  let callCount = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        capturedBodies.push(body);
+        callCount++;
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (callCount === 1) {
+          // Round 1 Turn 1: call read_file on src/calc.js
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "tc_r1_read",
+                        type: "function",
+                        function: {
+                          name: "read_file",
+                          arguments: JSON.stringify({ file_path: "src/calc.js" }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        if (callCount === 2) {
+          // Round 1 Turn 2: return structured proposal + open_questions (needs_reply)
+          const r1Json = JSON.stringify({
+            verdict: "approve_with_notes",
+            consensus_status: "needs_reply",
+            summary: "Proposed separating validation from arithmetic core; need partner input on batch API shape.",
+            open_questions: [
+              { target: "technical", question: "Should divideBatch accept Float64Array or generic Iterable?" },
+              { target: "needs_user", question: "Do we prioritize zero-copy memory or strict NaN rejection?" },
+            ],
+            findings: [
+              {
+                severity: "suggestion",
+                title: "Introduce typed batch kernel",
+                file: "src/calc.js",
+                line: "4-6",
+                detail: "Current scalar divide(a, b) lacks vectorized path.",
+                suggestion: "Add divideBatch(a, b) alongside scalar divide.",
+              },
+            ],
+            markdown_report: "## Round 1 Notes\n\nInspected `src/calc.js:4-6` and proposed typed batch kernel.",
+          });
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: r1Json }, finish_reason: "stop" }],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        // Round 2 (callCount === 3): converge!
+        const r2Json = JSON.stringify({
+          verdict: "lgtm",
+          consensus_status: "converged",
+          summary: "Agreed on Float64Array divideBatch with optional strictNaN flag.",
+          open_questions: [],
+          findings: [
+            {
+              severity: "suggestion",
+              title: "Final agreed Float64Array divideBatch design",
+              file: "src/calc.js",
+              line: "4-6",
+              detail: "Both sides agree Float64Array avoids GC pressure while keeping scalar divide intact.",
+              suggestion: "Implement divideBatch(a: Float64Array, b: Float64Array, strictNaN = false).",
+            },
+          ],
+          markdown_report: "## Round 2 Consensus\n\nConverged on Float64Array design.",
+        });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: r2Json }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-disc-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "discuss-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    const savedProf = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Discuss Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-disc-1234",
+        model: "gpt-5.4",
+        default_max_rounds: 5,
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+    assert.equal(savedProf.structuredContent.profile.default_max_rounds, 5);
+
+    // Round 1: start discuss session (inherits default_max_rounds=5)
+    const r1Start = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Co-design a high-throughput batch division API for src/calc.js",
+        mode: "deep",
+        review_type: "discuss",
+      },
+    });
+    assert.equal(r1Start.structuredContent.review_type, "discuss");
+    assert.equal(r1Start.structuredContent.round, 1);
+    assert.equal(r1Start.structuredContent.max_rounds, 5);
+
+    const { stdout: r1Out } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, r1Start.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    const r1Prog = (await client.callTool({ name: "get_job_progress", arguments: { job_id: r1Start.structuredContent.job_id } })).structuredContent.job;
+    const sessionId = r1Prog.session_id;
+    assert.ok(sessionId && sessionId.startsWith("ses_"), `Expected ses_ session_id, got ${sessionId}`);
+    assert.ok(r1Out.length <= 1850, `Per-round discuss stdout must stay ultra-compact (${r1Out.length} chars):\n${r1Out}`);
+    assert.ok(r1Out.includes(`Session: ${sessionId} | Round 1/5 (4 rounds remaining) | Status: NEEDS_REPLY`), `Bad R1 header:\n${r1Out}`);
+    assert.ok(r1Out.includes("[Technical]"), `Missing technical question:\n${r1Out}`);
+    assert.ok(r1Out.includes("[Needs User Decision]"), `Missing user-decision question:\n${r1Out}`);
+
+    // Round 2: continue same session_id!
+    const r2Start = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        session_id: sessionId,
+        review_type: "discuss",
+        intent: "Let's use Float64Array with optional strictNaN=false to satisfy zero-copy default.",
+        mode: "deep",
+      },
+    });
+    assert.equal(r2Start.structuredContent.session_id, sessionId);
+    assert.equal(r2Start.structuredContent.round, 2);
+    assert.equal(r2Start.structuredContent.max_rounds, 5);
+
+    const { stdout: r2Out } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, r2Start.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(r2Out.includes(`Session: ${sessionId} | Round 2/5 (3 rounds remaining) | Status: CONVERGED`), `Bad R2 header:\n${r2Out}`);
+
+    // Verify Round 2 prompt received folded Round 1 summary + inspected_files WITHOUT raw Round 1 source dump!
+    const r2PromptText = JSON.stringify(capturedBodies[2].messages);
+    assert.ok(r2PromptText.includes("Round 1 Summary"), "Round 2 must receive folded Round 1 summary");
+    assert.ok(r2PromptText.includes("src/calc.js"), "Round 2 must receive inspected files list");
+    assert.ok(!r2PromptText.includes("export function add(a, b)"), "Round 2 must fold out bulky raw Round 1 read_file dumps");
+    assert.ok(r2PromptText.includes("Round 2/5 (3 rounds remaining"), "Round 2 external model must see round countdown");
+
+    // Verify History has ONLY 1 merged entry with 2 rounds & single evolving Markdown transcript!
+    const histList = (await client.callTool({ name: "app_list_history", arguments: {} })).structuredContent;
+    assert.equal(histList.total, 1, "Multi-round session must stay merged as 1 history entry");
+    assert.equal(histList.items[0].id, sessionId);
+    assert.equal(histList.items[0].round, 2);
+    assert.equal(histList.items[0].consensus_status, "converged");
+
+    const detail = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: sessionId } })).structuredContent.record;
+    assert.equal(detail.rounds.length, 2);
+    assert.ok(detail.report_path && fs.existsSync(detail.report_path));
+    const mdDisk = fs.readFileSync(detail.report_path, "utf8");
+    assert.ok(mdDisk.includes("## Round 1 / 5") && mdDisk.includes("## Round 2 / 5"), "Evolving transcript must contain both rounds");
+
+    // Verify show_review_result works with session_id alias!
+    const showCard = await client.callTool({
+      name: "show_review_result",
+      arguments: { session_id: sessionId },
+    });
+    assert.ok(!showCard.isError);
+    assert.equal(showCard.structuredContent.session_id, sessionId);
+    assert.equal(showCard.structuredContent.round, 2);
+    assert.equal(showCard.structuredContent.consensus_status, "converged");
+
+    // Deleting session cleans up JSON + .md report + empty .code-reviewer/ dir + ALL round jobs!
+    const del = await client.callTool({
+      name: "app_delete_history",
+      arguments: { review_id: sessionId },
+    });
+    assert.equal(del.structuredContent.deleted_count, 1);
+    assert.ok(!fs.existsSync(detail.report_path), "Session .md transcript must be removed on delete");
+    assert.ok(!fs.existsSync(path.join(repoDir, ".code-reviewer")), "Empty .code-reviewer dir must be removed");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

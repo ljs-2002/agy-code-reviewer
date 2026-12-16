@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  ConsensusStatus,
+  DiscussionQuestion,
   JobProgressRecord,
   JobStatus,
   JobTraceSummary,
@@ -27,6 +29,11 @@ export interface ReviewResultPayload {
   status?: JobStatus;
   job_id?: string;
   review_id?: string;
+  session_id?: string;
+  round?: number;
+  max_rounds?: number;
+  consensus_status?: ConsensusStatus;
+  open_questions?: DiscussionQuestion[];
   verdict?: ReviewVerdict;
   summary?: string;
   blocking_count?: number;
@@ -54,6 +61,11 @@ interface CardSnapshot {
   status: JobStatus;
   job_id?: string;
   review_id?: string;
+  session_id?: string;
+  round?: number;
+  max_rounds?: number;
+  consensus_status?: ConsensusStatus;
+  open_questions?: DiscussionQuestion[];
   model: string;
   mode: ReviewMode;
   review_type: ReviewType;
@@ -87,11 +99,18 @@ function fromPayload(
   const perfNow = performance.now();
   const rawType = payload?.review_type ?? input?.review_type;
   const reviewType: ReviewType =
-    rawType === "plan" || rawType === "advice" ? rawType : "code";
+    rawType === "plan" || rawType === "advice" || rawType === "discuss"
+      ? rawType
+      : "code";
   if (fallbackError) {
     return {
       status: "failed",
       job_id: payload?.job_id,
+      session_id: payload?.session_id,
+      round: payload?.round,
+      max_rounds: payload?.max_rounds,
+      consensus_status: payload?.consensus_status,
+      open_questions: payload?.open_questions,
       model: payload?.model || "external-llm",
       mode: payload?.mode === "quick" || input?.mode === "quick" ? "quick" : "deep",
       review_type: reviewType,
@@ -143,6 +162,11 @@ function fromPayload(
     status: inferredStatus,
     job_id: payload.job_id,
     review_id: payload.review_id,
+    session_id: payload.session_id,
+    round: payload.round,
+    max_rounds: payload.max_rounds,
+    consensus_status: payload.consensus_status,
+    open_questions: payload.open_questions,
     model: payload.model || input?.profile || "external-llm",
     mode: payload.mode === "quick" ? "quick" : "deep",
     review_type: reviewType,
@@ -172,10 +196,17 @@ function fromJobRecord(job: JobProgressRecord): CardSnapshot {
     status: job.status,
     job_id: job.job_id,
     review_id: job.review_id,
+    session_id: job.session_id,
+    round: job.round,
+    max_rounds: job.max_rounds,
+    consensus_status: job.consensus_status,
+    open_questions: job.open_questions,
     model: job.model,
     mode: job.mode,
     review_type:
-      job.review_type === "plan" || job.review_type === "advice"
+      job.review_type === "plan" ||
+      job.review_type === "advice" ||
+      job.review_type === "discuss"
         ? job.review_type
         : "code",
     started_at: job.started_at,
@@ -628,11 +659,15 @@ export function InlineReview({
           <span className="crc-brand">
             <CrcLogoIcon />
             <span className="crc-brand-name">
-              {snap.review_type === "plan"
-                ? "Plan Review"
-                : snap.review_type === "advice"
-                  ? "Tech Advice"
-                  : "Cross Review"}
+              {snap.review_type === "discuss"
+                ? snap.round && snap.max_rounds
+                  ? `Cross Discussion · R${snap.round}/${snap.max_rounds}`
+                  : "Cross Discussion"
+                : snap.review_type === "plan"
+                  ? "Plan Review"
+                  : snap.review_type === "advice"
+                    ? "Tech Advice"
+                    : "Cross Review"}
             </span>
           </span>
           <span className="crc-meta">
@@ -723,15 +758,21 @@ export function InlineReview({
                     }
                     size={13}
                   />
-                  {isLgtm
-                    ? snap.review_type === "advice" && snap.suggestion_count > 0
-                      ? "建议已生成"
-                      : "LGTM"
-                    : snap.verdict === "changes_requested" || isBlocking
-                      ? "需要修改"
-                      : snap.review_type === "advice"
+                  {snap.review_type === "discuss" && snap.consensus_status
+                    ? snap.consensus_status === "converged"
+                      ? "讨论已收敛"
+                      : snap.consensus_status === "needs_reply"
+                        ? "等待回复"
+                        : "讨论进行中"
+                    : isLgtm
+                      ? snap.review_type === "advice" && snap.suggestion_count > 0
                         ? "建议已生成"
-                        : "通过（有备注）"}
+                        : "LGTM"
+                      : snap.verdict === "changes_requested" || isBlocking
+                        ? "需要修改"
+                        : snap.review_type === "advice"
+                          ? "建议已生成"
+                          : "通过（有备注）"}
                 </span>
                 <span
                   className="crc-counts"

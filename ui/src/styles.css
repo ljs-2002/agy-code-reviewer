@@ -1758,7 +1758,125 @@ textarea {
 
 .detail-tabs {
   margin: 18px 0 12px;
-  max-width: 380px;
+  max-width: 480px;
+}
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.round-card {
+  border: 1px solid var(--cr-border);
+  border-radius: var(--r-lg);
+  background: var(--cr-bg);
+  overflow: hidden;
+}
+.round-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--cr-border-2);
+  background: var(--cr-bg-2);
+}
+.round-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cr-text);
+}
+.round-model {
+  font-size: 11px;
+  color: var(--cr-text-2);
+}
+.round-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--cr-text-3);
+}
+.round-msg {
+  padding: 10px 12px;
+}
+.round-msg--agy {
+  border-bottom: 1px dashed var(--cr-border-2);
+  background: color-mix(in srgb, var(--cr-bg-2) 45%, var(--cr-bg));
+}
+.round-role {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--cr-text-3);
+  margin-bottom: 4px;
+}
+.round-text {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--cr-text);
+  white-space: pre-wrap;
+}
+.round-points {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.round-point {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--cr-border-2);
+  background: var(--cr-bg-2);
+}
+.round-point-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.round-point-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.round-point-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cr-text);
+}
+.round-point-detail {
+  font-size: 12px;
+  color: var(--cr-text-2);
+  line-height: 1.5;
+}
+.round-point-sug {
+  font-size: 12px;
+  color: var(--cr-text);
+  line-height: 1.45;
+}
+.round-questions {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--cr-border-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.round-q-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cr-text-3);
+}
+.round-q-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cr-text);
 }
 
 .findings {

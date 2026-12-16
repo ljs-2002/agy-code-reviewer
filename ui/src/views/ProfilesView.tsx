@@ -210,6 +210,7 @@ interface FormState {
   budget_preset: ExplorationBudgetPreset;
   max_turns: string;
   max_duration_min: string;
+  default_max_rounds: string;
   max_tokens: string;
   timeout_s: string;
   headers: HeaderRow[];
@@ -237,6 +238,7 @@ function fromProfile(p?: ProfilePublic): FormState {
     budget_preset: preset,
     max_turns: String(turns),
     max_duration_min: String(durMin),
+    default_max_rounds: String(p?.default_max_rounds ?? 6),
     max_tokens: String(p?.max_tokens ?? 4096),
     timeout_s: String(Math.round((p?.timeout_ms ?? 120_000) / 1000)),
     headers: Object.entries(p?.custom_headers ?? {}).map(([k, v]) => ({ k, v })),
@@ -259,6 +261,8 @@ function validate(f: FormState): Errors {
   if (!Number.isInteger(mt) || mt < 256 || mt > 128000) e.max_tokens = "256 – 128000";
   const ts = Number(f.timeout_s);
   if (!Number.isFinite(ts) || ts < 5 || ts > 600) e.timeout_s = "5 – 600 秒";
+  const mr = Number(f.default_max_rounds);
+  if (!Number.isInteger(mr) || mr < 2 || mr > 12) e.default_max_rounds = "2 – 12 轮";
   if (f.budget_preset === "custom") {
     const turns = Number(f.max_turns);
     if (!Number.isInteger(turns) || turns < 0 || turns > 200) e.max_turns = "0（不限）或 1 – 200";
@@ -393,6 +397,7 @@ function ProfileEditor({
           form.budget_preset === "custom"
             ? Math.round((Number(form.max_duration_min) || 0) * 60_000)
             : (BUDGET_PRESETS.find((b) => b.value === form.budget_preset)?.minutes ?? 6) * 60_000,
+        default_max_rounds: Number(form.default_max_rounds) || 6,
         custom_headers: headersToRecord(form.headers),
       });
       // Reset local form & clear plaintext key immediately after successful save
@@ -757,15 +762,31 @@ function ProfileEditor({
             </Field>
           </div>
         )}
-        <Field label="单次最大输出 tokens" htmlFor="f-maxtok" error={shownErrors.max_tokens}>
-          <input
-            id="f-maxtok"
-            className="input mono"
-            inputMode="numeric"
-            value={form.max_tokens}
-            onChange={(e) => set("max_tokens", e.target.value.replace(/[^\d]/g, ""))}
-          />
-        </Field>
+        <div className="budget-grid">
+          <Field label="单次最大输出 tokens" htmlFor="f-maxtok" error={shownErrors.max_tokens}>
+            <input
+              id="f-maxtok"
+              className="input mono"
+              inputMode="numeric"
+              value={form.max_tokens}
+              onChange={(e) => set("max_tokens", e.target.value.replace(/[^\d]/g, ""))}
+            />
+          </Field>
+          <Field
+            label="默认多轮讨论上限（轮）"
+            htmlFor="f-maxrounds"
+            error={shownErrors.default_max_rounds}
+            hint="双模型讨论默认轮数（2 – 12），单次调用可覆盖"
+          >
+            <input
+              id="f-maxrounds"
+              className="input mono"
+              inputMode="numeric"
+              value={form.default_max_rounds}
+              onChange={(e) => set("default_max_rounds", e.target.value.replace(/[^\d]/g, ""))}
+            />
+          </Field>
+        </div>
       </Section>
 
       {/* Advanced */}

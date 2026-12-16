@@ -50,7 +50,7 @@ export default function App() {
       return;
     }
 
-    const app = new McpApp({ name: "Code Reviewer", version: "1.3.0" }, {});
+    const app = new McpApp({ name: "Code Reviewer", version: "1.4.0" }, {});
 
     // Handlers must be registered before connect().
     app.ontoolinput = (params) => {
@@ -335,12 +335,13 @@ function parseReviewPayloadFromText(text: string): ReviewResultPayload | null {
       job_id: jobMatch[0],
     };
   }
-  const revMatch = /\brev_[a-zA-Z0-9_-]{4,80}\b/.exec(trimmed);
+  const revMatch = /\b(?:rev|ses)_[a-zA-Z0-9_-]{4,80}\b/.exec(trimmed);
   if (revMatch) {
     return {
       view: "review_result",
       status: "done",
       review_id: revMatch[0],
+      ...(revMatch[0].startsWith("ses_") ? { session_id: revMatch[0], review_type: "discuss" } : {}),
     };
   }
   return null;

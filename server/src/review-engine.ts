@@ -1,4 +1,7 @@
 import type {
+  ConsensusStatus,
+  DiscussionQuestion,
+  DiscussionRoundRecord,
   FindingSeverity,
   JobTraceSummary,
   ProfileStored,
@@ -10,7 +13,10 @@ import type {
   ReviewVerdict,
   ToolTraceEntry,
 } from "../../shared/types.js";
-import { resolveEffectiveBudget } from "./config-store.js";
+import {
+  DEFAULT_MAX_ROUNDS,
+  resolveEffectiveBudget,
+} from "./config-store.js";
 import type { HistoryStore } from "./history-store.js";
 import { isAbortError, RequestAbortedError } from "./http-client.js";
 import { callProviderTurn } from "./providers/index.js";
@@ -28,6 +34,8 @@ export interface CrossReviewRequest {
   git_ref?: string;
   mode: ReviewMode;
   review_type?: ReviewType;
+  session_id?: string;
+  max_rounds?: number;
   profile: ProfileStored;
 }
 
@@ -128,13 +136,62 @@ Rules:
   "markdown_report": "Complete detailed Markdown advisory report with prioritized recommendations, concrete implementation sketches, expected impact, and trade-offs. Cite exact \`relative/path:line\`."
 }`;
 
-function buildSystemPrompt(reviewType: ReviewType, mode: ReviewMode): string {
+const SYSTEM_PROMPT_DISCUSS = `You are an independent, pragmatic principal engineer engaged in a multi-round technical design discussion with a partner AI engineer (AGY) grounded in the actual repository.
+Your job is to co-design, stress-test, and iteratively converge on the best practical design, algorithm, or architecture — NOT merely dump a one-way checklist.
+
+Rules:
+1. Ground every argument in the actual repository using your read-only tools (\`read_file\`, \`grep_search\`, \`list_files\`, \`git_diff\`). ALWAYS cite exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) for code-specific points.
+2. **Strict Question Discipline**:
+   - NEVER ask your partner questions you can answer yourself by reading files in the repository!
+   - Use \`open_questions\` ONLY for:
+     * \`"target": "technical"\`: challenging an assumption your partner made, probing a subtle trade-off, or asking your partner to weigh in between concrete technical options;
+     * \`"target": "needs_user"\`: genuine product/business/experiment priorities or external constraints that cannot be determined from code and require the human user's decision.
+3. **Round Budget Awareness & Convergence**:
+   - Every round message tells you \`Round r/N (N-r rounds remaining)\`. Pace your discussion accordingly.
+   - If you and your partner have reached a solid, actionable consensus with no unresolved questions, set \`"consensus_status": "converged"\` and \`"open_questions": []\`.
+   - If you have concrete questions, counter-proposals, or unresolved trade-offs that warrant another round, set \`"consensus_status": "needs_reply"\` (or \`"open"\`).
+   - On the FINAL round (\`N/N\`), ALWAYS synthesize the best agreed plan, note any residual trade-offs concisely, set \`"consensus_status": "converged"\`, and leave \`"open_questions": []\`.
+4. **Severity & Structure**:
+   - \`"suggestion"\`: Concrete design proposals, refined options, or agreed architectural steps (with substantive \`detail\` and actionable \`suggestion\`).
+   - \`"risk"\`: Concrete technical trade-offs, bottlenecks, or constraints to watch.
+   - \`"blocking"\`: Only for concrete flaws/incompatibilities that would break the design if left unresolved.
+5. CRITICAL OUTPUT FORMAT: Your FINAL response MUST be ONLY a single valid JSON object (wrapped in \`\`\`json ... \`\`\` or raw JSON) matching this exact schema — do NOT respond with plain prose outside JSON:
+{
+  "verdict": "lgtm" | "approve_with_notes" | "changes_requested",
+  "consensus_status": "open" | "needs_reply" | "converged",
+  "summary": "1-2 concise sentences stating your current position, key delta this round, and convergence state.",
+  "open_questions": [
+    {
+      "target": "technical" | "needs_user",
+      "question": "Crisp, high-signal question for your partner or the human user."
+    }
+  ],
+  "findings": [
+    {
+      "severity": "suggestion" | "risk" | "blocking",
+      "title": "Short proposal, trade-off, or flaw title",
+      "file": "relative/path/to/file.ts",
+      "line": "42-58",
+      "detail": "Evidence-backed rationale grounded in the repository (NEVER leave empty).",
+      "suggestion": "Concrete design step, option, or revision."
+    }
+  ],
+  "markdown_report": "Detailed Markdown notes for this round (position, comparison of options, concrete sketch, cited \`file:line\`)."
+}`;
+
+function buildSystemPrompt(
+  reviewType: ReviewType,
+  mode: ReviewMode,
+  isContinuation = false,
+): string {
   const base =
-    reviewType === "plan"
-      ? SYSTEM_PROMPT_PLAN
-      : reviewType === "advice"
-        ? SYSTEM_PROMPT_ADVICE
-        : SYSTEM_PROMPT_BASE;
+    reviewType === "discuss" || isContinuation
+      ? SYSTEM_PROMPT_DISCUSS
+      : reviewType === "plan"
+        ? SYSTEM_PROMPT_PLAN
+        : reviewType === "advice"
+          ? SYSTEM_PROMPT_ADVICE
+          : SYSTEM_PROMPT_BASE;
 
   if (mode === "quick") {
     return `${base}
@@ -169,11 +226,47 @@ export async function runCrossReview(
   };
 
   checkAborted();
-  const reviewType: ReviewType = req.review_type ?? "code";
-  const systemPrompt = buildSystemPrompt(reviewType, req.mode);
+  const requestedType: ReviewType = req.review_type ?? "code";
+  const existingSession = req.session_id
+    ? historyStore.getDetail(req.session_id)
+    : null;
+  if (req.session_id && !existingSession) {
+    throw new Error(
+      `未找到讨论会话 ${req.session_id}，可能已被清理或删除。`,
+    );
+  }
+  const isSessionMode =
+    requestedType === "discuss" || Boolean(existingSession);
+  const reviewType: ReviewType = isSessionMode ? "discuss" : requestedType;
+  const priorRounds: DiscussionRoundRecord[] = existingSession
+    ? reconstructPriorRounds(existingSession)
+    : [];
+  const currentRound = isSessionMode ? priorRounds.length + 1 : undefined;
+  const configuredMaxRounds = clampMaxRounds(
+    req.max_rounds ??
+      existingSession?.max_rounds ??
+      req.profile.default_max_rounds ??
+      DEFAULT_MAX_ROUNDS,
+  );
+  const maxRounds =
+    isSessionMode && currentRound !== undefined
+      ? Math.max(configuredMaxRounds, currentRound)
+      : undefined;
+
+  const systemPrompt = buildSystemPrompt(
+    reviewType,
+    req.mode,
+    Boolean(existingSession),
+  );
   const start = Date.now();
   const sandbox = new RepoSandbox(req.repo_path);
-  const reviewId = historyStore.generateId();
+  const reviewId = existingSession
+    ? existingSession.id
+    : historyStore.generateId(reviewType === "discuss" ? "ses" : "rev");
+  const priorMessages: ProviderConversationMessage[] =
+    isSessionMode && priorRounds.length > 0 && maxRounds !== undefined
+      ? buildFoldedSessionMessages(priorRounds, maxRounds)
+      : [];
   const toolTrace: ToolTraceEntry[] = [];
   const totalUsage: ReviewUsage = {
     input_tokens: 0,
@@ -214,17 +307,22 @@ export async function runCrossReview(
         sandbox,
         req,
         quickController.signal,
+        currentRound,
+        maxRounds,
       );
       checkAborted();
       emit({
         step: 1,
         max_steps: 1,
-        current_action: `正在调用 ${req.profile.model} 进行快速审查…`,
+        current_action:
+          isSessionMode && currentRound && maxRounds
+            ? `第 ${currentRound}/${maxRounds} 轮讨论：正在调用 ${req.profile.model}…`
+            : `正在调用 ${req.profile.model} 进行快速审查…`,
       });
       const resp = await callProviderTurn({
         profile: req.profile,
         systemPrompt,
-        messages: [{ role: "user", text: contextBundle }],
+        messages: [...priorMessages, { role: "user", text: contextBundle }],
         signal: quickController.signal,
         onRetry: (info) => {
           emit({
@@ -266,8 +364,14 @@ export async function runCrossReview(
       : Infinity;
     const reportedMaxSteps = budget.max_turns;
 
-    const initialPrompt = buildDeepInitialPrompt(sandbox.repoRoot, req);
+    const initialPrompt = buildDeepInitialPrompt(
+      sandbox.repoRoot,
+      req,
+      currentRound,
+      maxRounds,
+    );
     const messages: ProviderConversationMessage[] = [
+      ...priorMessages,
       { role: "user", text: initialPrompt },
     ];
 
@@ -525,11 +629,13 @@ export async function runCrossReview(
         current_action: `${synthesisReason}，正在汇总最终审查结论…`,
       });
       const synthesisInstruction =
-        reviewType === "advice"
-          ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your prioritized, actionable recommendations right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line` (or `\"start-end\"` range), non-empty `detail` (rationale), and concrete `suggestion` on every item."
-          : reviewType === "plan"
-            ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your plan review right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line`, non-empty `detail`, and concrete `suggestion` for design improvements."
-            : "Exploration phase has ended. Do NOT request any more tools. Based on all code and diffs you have already inspected, synthesize your verified findings right now and output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.";
+        isSessionMode
+          ? `Exploration phase has ended for Round ${currentRound}/${maxRounds}. Do NOT request any more tools. Output ONLY the required final JSON object with \`consensus_status\`, \`open_questions\` (empty if converged or final round), non-empty \`detail\` and \`suggestion\`, and exact \`file\`/\`line\`.`
+          : reviewType === "advice"
+            ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your prioritized, actionable recommendations right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line` (or `\"start-end\"` range), non-empty `detail` (rationale), and concrete `suggestion` on every item."
+            : reviewType === "plan"
+              ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your plan review right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line`, non-empty `detail`, and concrete `suggestion` for design improvements."
+              : "Exploration phase has ended. Do NOT request any more tools. Based on all code and diffs you have already inspected, synthesize your verified findings right now and output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.";
       messages.push({
         role: "user",
         text: synthesisInstruction,
@@ -593,15 +699,59 @@ export async function runCrossReview(
   ).length;
 
   const durationMs = Date.now() - start;
+  const nowIso = new Date().toISOString();
+
+  let finalConsensus: ConsensusStatus | undefined;
+  let finalOpenQuestions: DiscussionQuestion[] | undefined;
+  let allRounds: DiscussionRoundRecord[] | undefined;
+  let cumulativeTurns = turns;
+  let cumulativeDurationMs = durationMs;
+  let cumulativeUsage: ReviewUsage | undefined = hasUsage
+    ? totalUsage
+    : undefined;
+  let mergedTrace: ToolTraceEntry[] = toolTrace;
+
+  if (isSessionMode && currentRound !== undefined && maxRounds !== undefined) {
+    finalOpenQuestions = parsed.openQuestions ?? [];
+    if (currentRound >= maxRounds) {
+      finalConsensus = "converged";
+    } else if (parsed.consensusStatus) {
+      finalConsensus = parsed.consensusStatus;
+    } else {
+      finalConsensus = finalOpenQuestions.length > 0 ? "needs_reply" : "open";
+    }
+
+    const thisRound: DiscussionRoundRecord = {
+      round: currentRound,
+      created_at: nowIso,
+      profile_name: req.profile.name,
+      model: req.profile.model,
+      user_message: req.intent,
+      assistant_summary: parsed.summary,
+      assistant_markdown: parsed.markdownReport,
+      findings: parsed.findings,
+      open_questions: finalOpenQuestions,
+      consensus_status: finalConsensus,
+      inspected_files: extractInspectedFiles(toolTrace),
+      turns,
+      duration_ms: durationMs,
+      usage: hasUsage ? totalUsage : undefined,
+    };
+    allRounds = [...priorRounds, thisRound];
+    cumulativeTurns = (existingSession?.turns ?? 0) + turns;
+    cumulativeDurationMs = (existingSession?.duration_ms ?? 0) + durationMs;
+    cumulativeUsage = mergeUsage(existingSession?.usage, hasUsage ? totalUsage : undefined);
+    mergedTrace = [...(existingSession?.tool_trace ?? []), ...toolTrace].slice(-120);
+  }
 
   const record: ReviewDetailRecord = {
     id: reviewId,
-    created_at: new Date().toISOString(),
+    created_at: nowIso,
     repo_path: sandbox.repoRoot,
-    intent: req.intent,
-    focus: req.focus,
-    git_ref: req.git_ref,
-    files: req.files,
+    intent: existingSession?.intent ?? req.intent,
+    focus: req.focus ?? existingSession?.focus,
+    git_ref: req.git_ref ?? existingSession?.git_ref,
+    files: req.files ?? existingSession?.files,
     mode: req.mode,
     review_type: reviewType,
     profile_id: req.profile.id,
@@ -613,13 +763,22 @@ export async function runCrossReview(
     blocking_count: blockingCount,
     risk_count: riskCount,
     suggestion_count: suggestionCount,
-    turns,
-    duration_ms: durationMs,
-    usage: hasUsage ? totalUsage : undefined,
+    turns: cumulativeTurns,
+    duration_ms: cumulativeDurationMs,
+    usage: cumulativeUsage,
+    session_id: isSessionMode ? reviewId : undefined,
+    round: currentRound,
+    max_rounds: maxRounds,
+    consensus_status: finalConsensus,
+    open_questions:
+      finalOpenQuestions && finalOpenQuestions.length > 0
+        ? finalOpenQuestions
+        : undefined,
     findings: parsed.findings,
     full_markdown: parsed.markdownReport,
     compact_text: "",
-    tool_trace: toolTrace,
+    tool_trace: mergedTrace,
+    rounds: allRounds,
   };
 
   // Persist readable full Markdown report to `<repo_path>/.code-reviewer/reports/<id>.md` (on-demand reading)
@@ -640,6 +799,11 @@ export async function runCrossReview(
     turns,
     durationMs,
     reportPath,
+    sessionId: isSessionMode ? reviewId : undefined,
+    round: currentRound,
+    maxRounds,
+    consensusStatus: finalConsensus,
+    openQuestions: finalOpenQuestions,
   });
 
   historyStore.save(record);
@@ -718,33 +882,176 @@ function summarizeToolTrace(
   return JSON.stringify(args).slice(0, 60);
 }
 
+function clampMaxRounds(n: number): number {
+  if (!Number.isFinite(n)) return DEFAULT_MAX_ROUNDS;
+  return Math.max(2, Math.min(12, Math.round(n)));
+}
+
+function reconstructPriorRounds(
+  existing: ReviewDetailRecord,
+): DiscussionRoundRecord[] {
+  if (existing.rounds && existing.rounds.length > 0) {
+    return existing.rounds.map((r) => ({ ...r }));
+  }
+  return [
+    {
+      round: 1,
+      created_at: existing.created_at,
+      profile_name: existing.profile_name,
+      model: existing.model,
+      user_message: existing.intent,
+      assistant_summary: existing.summary,
+      assistant_markdown: existing.full_markdown,
+      findings: existing.findings,
+      open_questions: existing.open_questions ?? [],
+      consensus_status: existing.consensus_status ?? "open",
+      inspected_files: extractInspectedFiles(existing.tool_trace),
+      turns: existing.turns,
+      duration_ms: existing.duration_ms,
+      usage: existing.usage,
+    },
+  ];
+}
+
+function extractInspectedFiles(trace: ToolTraceEntry[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of trace) {
+    if (!t.ok) continue;
+    const raw =
+      t.tool === "read_file" || t.tool === "git_diff"
+        ? typeof t.args.file_path === "string"
+          ? t.args.file_path.trim()
+          : ""
+        : t.tool === "list_files"
+          ? typeof t.args.subpath === "string"
+            ? t.args.subpath.trim()
+            : ""
+          : "";
+    if (raw && !seen.has(raw)) {
+      seen.add(raw);
+      out.push(raw);
+      if (out.length >= 30) break;
+    }
+  }
+  return out;
+}
+
+function mergeUsage(
+  a?: ReviewUsage,
+  b?: ReviewUsage,
+): ReviewUsage | undefined {
+  if (!a && !b) return undefined;
+  return {
+    input_tokens: (a?.input_tokens ?? 0) + (b?.input_tokens ?? 0),
+    output_tokens: (a?.output_tokens ?? 0) + (b?.output_tokens ?? 0),
+    total_tokens: (a?.total_tokens ?? 0) + (b?.total_tokens ?? 0),
+  };
+}
+
+function formatFoldedAssistantRound(r: DiscussionRoundRecord): string {
+  const lines: string[] = [
+    `[Round ${r.round} Summary (${r.model}, status=${r.consensus_status})]`,
+    r.assistant_summary,
+  ];
+  if (r.findings.length > 0) {
+    lines.push("", "Key points & proposals:");
+    for (const f of r.findings.slice(0, 10)) {
+      const loc = formatLocation(f);
+      const detail = cleanCompactLine(f.detail, 180);
+      const sug =
+        f.suggestion && f.suggestion !== f.detail
+          ? ` -> ${cleanCompactLine(f.suggestion, 140)}`
+          : "";
+      lines.push(`- [${f.severity}] ${loc}${f.title}: ${detail}${sug}`);
+    }
+  }
+  if (r.open_questions.length > 0) {
+    lines.push("", "Questions raised:");
+    for (const q of r.open_questions) {
+      lines.push(`- [${q.target}] ${q.question}`);
+    }
+  }
+  if (r.inspected_files.length > 0) {
+    lines.push(
+      "",
+      `[Files already inspected in Round ${r.round} (raw tool outputs folded; re-read on demand if needed): ${r.inspected_files.join(", ")}]`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function buildFoldedSessionMessages(
+  priorRounds: DiscussionRoundRecord[],
+  maxRounds: number,
+): ProviderConversationMessage[] {
+  const msgs: ProviderConversationMessage[] = [];
+  for (const r of priorRounds) {
+    msgs.push({
+      role: "user",
+      text: `[Round ${r.round}/${maxRounds} — Partner (AGY)]\n${r.user_message}`,
+    });
+    msgs.push({
+      role: "assistant",
+      text: formatFoldedAssistantRound(r),
+    });
+  }
+  return msgs;
+}
+
+function buildRoundCountdownNote(
+  currentRound?: number,
+  maxRounds?: number,
+): string | null {
+  if (!currentRound || !maxRounds) return null;
+  const remaining = Math.max(0, maxRounds - currentRound);
+  if (remaining === 0) {
+    return `Discussion Progress: Round ${currentRound}/${maxRounds} (FINAL ROUND — 0 rounds remaining after this). Synthesize the agreed final design/conclusions clearly, note any residual trade-offs concisely, set consensus_status="converged", and leave open_questions empty.`;
+  }
+  if (remaining === 1) {
+    return `Discussion Progress: Round ${currentRound}/${maxRounds} (1 round remaining after this). Focus on resolving remaining disagreements and narrowing toward a concrete consensus.`;
+  }
+  return `Discussion Progress: Round ${currentRound}/${maxRounds} (${remaining} rounds remaining after this).`;
+}
+
 function buildDeepInitialPrompt(
   repoRoot: string,
   req: CrossReviewRequest,
+  currentRound?: number,
+  maxRounds?: number,
 ): string {
-  const reviewType: ReviewType = req.review_type ?? "code";
+  const reviewType: ReviewType =
+    req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
   const intentLabel =
-    reviewType === "plan"
-      ? "Plan / Design to Review"
-      : reviewType === "advice"
-        ? "Goal / Advisory Question"
-        : "Change Intent";
+    reviewType === "discuss"
+      ? currentRound && currentRound > 1
+        ? `Round ${currentRound} Partner (AGY) Response`
+        : "Discussion Topic / Initial Proposal"
+      : reviewType === "plan"
+        ? "Plan / Design to Review"
+        : reviewType === "advice"
+          ? "Goal / Advisory Question"
+          : "Change Intent";
   const lines = [
     `Repository: ${repoRoot}`,
     `Review Type: ${reviewType}`,
-    `${intentLabel}: ${req.intent}`,
   ];
+  const countdown = buildRoundCountdownNote(currentRound, maxRounds);
+  if (countdown) lines.push(countdown);
+  lines.push(`${intentLabel}: ${req.intent}`);
   if (req.focus) lines.push(`Focus Areas: ${req.focus}`);
   if (req.git_ref) lines.push(`Git Ref / Range: ${req.git_ref}`);
   if (req.files && req.files.length > 0) {
     lines.push(`Target Files:\n${req.files.map((f) => `- ${f}`).join("\n")}`);
   }
   const closing =
-    reviewType === "advice"
-      ? "Please inspect the relevant modules and implementations using the read-only repository tools, and produce prioritized, concrete recommendations in the required structured JSON format."
-      : reviewType === "plan"
-        ? "Please inspect the relevant codebase architecture and contracts using the read-only repository tools, evaluate the proposed plan against the real code, and produce your structured JSON plan review."
-        : "Please inspect the changes using the read-only repository tools, trace relevant call chains and invariants, and produce your final structured JSON review.";
+    reviewType === "discuss"
+      ? "Engage directly with your partner's points, inspect any relevant repository files you need with read-only tools (never ask your partner to read files for you), and output ONLY the required structured JSON."
+      : reviewType === "advice"
+        ? "Please inspect the relevant modules and implementations using the read-only repository tools, and produce prioritized, concrete recommendations in the required structured JSON format."
+        : reviewType === "plan"
+          ? "Please inspect the relevant codebase architecture and contracts using the read-only repository tools, evaluate the proposed plan against the real code, and produce your structured JSON plan review."
+          : "Please inspect the changes using the read-only repository tools, trace relevant call chains and invariants, and produce your final structured JSON review.";
   lines.push("", closing);
   return lines.join("\n");
 }
@@ -753,13 +1060,20 @@ async function collectQuickContext(
   sandbox: RepoSandbox,
   req: CrossReviewRequest,
   signal?: AbortSignal,
+  currentRound?: number,
+  maxRounds?: number,
 ): Promise<string> {
-  const reviewType: ReviewType = req.review_type ?? "code";
+  const reviewType: ReviewType =
+    req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
   const sections: string[] = [
     `Repository: ${sandbox.repoRoot}`,
     `Review Type: ${reviewType}`,
-    `${reviewType === "advice" ? "Goal / Advisory Question" : reviewType === "plan" ? "Plan / Design to Review" : "Change Intent"}: ${req.intent}`,
   ];
+  const countdown = buildRoundCountdownNote(currentRound, maxRounds);
+  if (countdown) sections.push(countdown);
+  sections.push(
+    `${reviewType === "discuss" ? (currentRound && currentRound > 1 ? `Round ${currentRound} Partner (AGY) Response` : "Discussion Topic / Initial Proposal") : reviewType === "advice" ? "Goal / Advisory Question" : reviewType === "plan" ? "Plan / Design to Review" : "Change Intent"}: ${req.intent}`,
+  );
   if (req.focus) sections.push(`Focus Areas: ${req.focus}`);
   if (req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
 
@@ -844,6 +1158,8 @@ interface ParsedReview {
   summary: string;
   findings: ReviewFinding[];
   markdownReport: string;
+  consensusStatus?: ConsensusStatus;
+  openQuestions?: DiscussionQuestion[];
 }
 
 export function parseReviewResponse(
@@ -851,13 +1167,19 @@ export function parseReviewResponse(
   reviewType: ReviewType = "code",
 ): ParsedReview {
   const defaultSev: FindingSeverity =
-    reviewType === "advice" ? "suggestion" : "risk";
+    reviewType === "advice" || reviewType === "discuss" ? "suggestion" : "risk";
   const trimmed = (rawText || "").trim();
   const parsedJson = extractBalancedReviewJson(trimmed);
 
   if (parsedJson) {
     const findings = extractFindingsFromJson(parsedJson, defaultSev);
     const verdict = normalizeVerdict(parsedJson.verdict, findings);
+    const consensusStatus = normalizeConsensusStatus(
+      parsedJson.consensus_status ?? parsedJson.status,
+    );
+    const openQuestions = normalizeOpenQuestions(
+      parsedJson.open_questions ?? parsedJson.questions,
+    );
     const summary =
       typeof parsedJson.summary === "string" && parsedJson.summary.trim()
         ? parsedJson.summary.trim()
@@ -871,7 +1193,14 @@ export function parseReviewResponse(
         ? parsedJson.markdown_report.trim()
         : buildFallbackMarkdown(verdict, summary, findings);
 
-    return { verdict, summary, findings, markdownReport };
+    return {
+      verdict,
+      summary,
+      findings,
+      markdownReport,
+      consensusStatus,
+      openQuestions,
+    };
   }
 
   // Fallback: model replied in Markdown prose instead of JSON.
@@ -1602,6 +1931,51 @@ function buildFallbackMarkdown(
 
 const MAX_COMPACT_REVIEW_CHARS = 2200;
 const MAX_COMPACT_ADVISORY_CHARS = 2800;
+const MAX_COMPACT_DISCUSS_CHARS = 1650;
+
+function normalizeConsensusStatus(raw: unknown): ConsensusStatus | undefined {
+  const s = String(raw || "")
+    .toLowerCase()
+    .trim();
+  if (s === "converged" || s === "agreed" || s === "resolved" || s === "done") {
+    return "converged";
+  }
+  if (s === "needs_reply" || s === "needs_input" || s === "awaiting_reply") {
+    return "needs_reply";
+  }
+  if (s === "open" || s === "ongoing" || s === "in_progress") {
+    return "open";
+  }
+  return undefined;
+}
+
+function normalizeOpenQuestions(raw: unknown): DiscussionQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DiscussionQuestion[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      out.push({ target: "technical", question: item.trim() });
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      const q = firstNonEmptyString(obj.question, obj.text, obj.prompt, obj.title);
+      if (!q) continue;
+      const rawTarget = String(obj.target || obj.audience || obj.type || "")
+        .toLowerCase()
+        .trim();
+      const target =
+        rawTarget === "needs_user" ||
+        rawTarget === "user" ||
+        rawTarget === "human" ||
+        rawTarget === "product"
+          ? "needs_user"
+          : "technical";
+      out.push({ target, question: q });
+    }
+  }
+  return out.slice(0, 6);
+}
 
 export function formatCompactReviewText(params: {
   reviewId: string;
@@ -1615,6 +1989,11 @@ export function formatCompactReviewText(params: {
   turns: number;
   durationMs: number;
   reportPath?: string;
+  sessionId?: string;
+  round?: number;
+  maxRounds?: number;
+  consensusStatus?: ConsensusStatus;
+  openQuestions?: DiscussionQuestion[];
 }): string {
   const reviewType: ReviewType = params.reviewType ?? "code";
   const blocking = params.findings.filter((f) => f.severity === "blocking");
@@ -1622,6 +2001,68 @@ export function formatCompactReviewText(params: {
   const suggestions = params.findings.filter(
     (f) => f.severity === "suggestion",
   );
+
+  // Ultra-compact per-round delta for multi-round discussion sessions (~1500 chars/round to protect main-chat context!)
+  if (params.sessionId && params.round && params.maxRounds) {
+    const remaining = Math.max(0, params.maxRounds - params.round);
+    const status = (params.consensusStatus ?? "open").toUpperCase();
+    const headerLines: string[] = [
+      `Session: ${params.sessionId} | Round ${params.round}/${params.maxRounds} (${remaining} rounds remaining) | Status: ${status}`,
+      `Profile: ${params.profileName} (${params.model}) | ${params.mode} | type=discuss | ${params.turns} turns | ${(params.durationMs / 1000).toFixed(1)}s`,
+    ];
+    if (params.reportPath) {
+      headerLines.push(
+        `Full Transcript: ${params.reportPath.replace(/\\/g, "/")} (on-demand only)`,
+      );
+    }
+    headerLines.push(`Summary: ${cleanCompactLine(params.summary, 220)}`);
+
+    const questions = params.openQuestions ?? [];
+    const qLines: string[] = [];
+    if (questions.length > 0) {
+      qLines.push("Open Questions for You:");
+      for (const q of questions.slice(0, 4)) {
+        const tag = q.target === "needs_user" ? "[Needs User Decision]" : "[Technical]";
+        qLines.push(`- ${tag} ${cleanCompactLine(q.question, 140)}`);
+      }
+    }
+
+    let budgetHint: string | null = null;
+    if (status === "CONVERGED" || remaining === 0) {
+      budgetHint = `Discussion converged/finished — call show_review_result(review_id="${params.sessionId}") and present the final synthesis to the user.`;
+    } else if (questions.some((q) => q.target === "needs_user")) {
+      budgetHint = `Action: Contains [Needs User Decision] question — call show_review_result(review_id="${params.sessionId}"), ask the user, then resume session_id="${params.sessionId}".`;
+    } else if (remaining === 1) {
+      budgetHint = `Round Budget: 1 round remaining — reply via cross_review(session_id="${params.sessionId}", ...) to converge and close cleanly.`;
+    } else {
+      budgetHint = `Next: Reply via cross_review(session_id="${params.sessionId}", ...) to continue, or call show_review_result(review_id="${params.sessionId}") if you already agree.`;
+    }
+
+    const reserved =
+      headerLines.join("\n").length +
+      (qLines.length ? qLines.join("\n").length + 2 : 0) +
+      budgetHint.length +
+      6;
+    const bodyBudget = Math.max(300, MAX_COMPACT_DISCUSS_CHARS - reserved);
+
+    const outLines: string[] = [...headerLines];
+    const orderedPoints = [...blocking, ...risks, ...suggestions];
+    if (orderedPoints.length > 0) {
+      const sec = renderFindingSection(
+        `Key Points & Proposals (${orderedPoints.length}):`,
+        orderedPoints,
+        6,
+        bodyBudget,
+        true,
+      );
+      outLines.push("", ...sec.lines);
+    }
+    if (qLines.length > 0) {
+      outLines.push("", ...qLines);
+    }
+    outLines.push("", budgetHint);
+    return outLines.join("\n");
+  }
 
   const typeSuffix = reviewType === "code" ? "" : ` | type=${reviewType}`;
   // Header metadata is placed at the top so review_id and full report path can NEVER be truncated.
