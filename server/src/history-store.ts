@@ -328,11 +328,33 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== "string" || !r.id.trim()) return null;
 
-  const verdict: ReviewVerdict =
+  const findings = Array.isArray(r.findings)
+    ? (r.findings as ReviewDetailRecord["findings"])
+    : [];
+  const blockingCount =
+    findings.length > 0
+      ? findings.filter((f) => f?.severity === "blocking").length
+      : toNonNegInt(r.blocking_count);
+  const riskCount =
+    findings.length > 0
+      ? findings.filter((f) => f?.severity === "risk").length
+      : toNonNegInt(r.risk_count);
+  const suggestionCount =
+    findings.length > 0
+      ? findings.filter((f) => f?.severity === "suggestion").length
+      : toNonNegInt(r.suggestion_count);
+
+  const storedVerdict: ReviewVerdict =
     typeof r.verdict === "string" &&
     VALID_VERDICTS.has(r.verdict as ReviewVerdict)
       ? (r.verdict as ReviewVerdict)
       : "approve_with_notes";
+  const verdict = reconcileStoredVerdict(
+    storedVerdict,
+    blockingCount,
+    riskCount,
+    suggestionCount,
+  );
 
   return {
     id: r.id,
@@ -361,9 +383,9 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
     model: typeof r.model === "string" ? r.model : "",
     verdict,
     summary: typeof r.summary === "string" ? r.summary : "",
-    blocking_count: toNonNegInt(r.blocking_count),
-    risk_count: toNonNegInt(r.risk_count),
-    suggestion_count: toNonNegInt(r.suggestion_count),
+    blocking_count: blockingCount,
+    risk_count: riskCount,
+    suggestion_count: suggestionCount,
     turns: toNonNegInt(r.turns),
     duration_ms: toNonNegInt(r.duration_ms),
     usage:
@@ -385,9 +407,7 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
         : undefined,
     consensus_status: sanitizeConsensusStatus(r.consensus_status),
     open_questions: sanitizeOpenQuestions(r.open_questions),
-    findings: Array.isArray(r.findings)
-      ? (r.findings as ReviewDetailRecord["findings"])
-      : [],
+    findings,
     full_markdown: typeof r.full_markdown === "string" ? r.full_markdown : "",
     compact_text: typeof r.compact_text === "string" ? r.compact_text : "",
     tool_trace: Array.isArray(r.tool_trace)
@@ -397,6 +417,19 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
       ? (r.rounds as DiscussionRoundRecord[])
       : undefined,
   };
+}
+
+function reconcileStoredVerdict(
+  stored: ReviewVerdict,
+  blockingCount: number,
+  riskCount: number,
+  suggestionCount: number,
+): ReviewVerdict {
+  if (blockingCount > 0) return "changes_requested";
+  if (riskCount > 0) return "approve_with_notes";
+  if (suggestionCount > 0) return "lgtm";
+  // Zero counts: never show red changes_requested when blocking_count === 0
+  return stored === "lgtm" ? "lgtm" : "approve_with_notes";
 }
 
 function sanitizeConsensusStatus(v: unknown): ConsensusStatus | undefined {

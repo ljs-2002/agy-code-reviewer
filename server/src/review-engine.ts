@@ -65,6 +65,7 @@ Rules:
      2. **Matched Threat Model & Scale**: Matches this project's actual trust boundary, runtime environment, and design contract — NOT importing public-web/multi-tenant paranoia, exotic hardware assumptions, or exhaustive audit/completeness requirements into local, internal, or single-user code.
      3. **Non-Redundant & In-Scope**: Addresses a genuine gap rather than layering redundant checks over an already-strong invariant/verification, advocating error-swallowing \`try/except\` boilerplate over fail-fast behavior, or faulting upstream library native behavior outside this change's scope.
    - Never fabricate filler findings just to avoid approving; if there are no real blocking bugs or realistic risks (even if there are optional \`[Defensive]\` suggestions), return \`"lgtm"\`.
+   - Verdict consistency: use \`"changes_requested"\` ONLY when there is at least one \`"blocking"\` finding; use \`"approve_with_notes"\` when there are 0 \`"blocking"\` findings and >=1 \`"risk"\` findings; use \`"lgtm"\` when there are 0 \`"blocking"\` and 0 \`"risk"\` findings.
 3. CRITICAL OUTPUT FORMAT: Your FINAL response MUST be ONLY a single valid JSON object (wrapped in \`\`\`json ... \`\`\` or raw JSON) matching this exact schema — do NOT respond with plain prose outside JSON:
 {
   "verdict": "lgtm" | "approve_with_notes" | "changes_requested",
@@ -118,7 +119,7 @@ Rules:
    - "suggestion": Your PRIMARY output — prioritized, concrete, actionable recommendations, algorithm/architecture optimizations, or design options. Every item MUST have a substantive \`detail\` (root cause, bottleneck, or rationale grounded in code) AND a concrete \`suggestion\` (specific implementation approach, expected gain, and trade-offs).
    - "risk": Real constraints, bottlenecks, or subtle caveats in the current implementation that any proposed optimization must respect.
    - "blocking": Use ONLY if you uncover a severe existing correctness bug in the codebase that must be fixed first before optimizations are valid.
-   - Return \`"verdict": "approve_with_notes"\` (or \`"lgtm"\` if no blocking bugs exist) — NEVER force \`"changes_requested"\` just because you have optimization suggestions.
+   - Return \`"verdict": "lgtm"\` when there are 0 \`"blocking"\` and 0 \`"risk"\` findings, \`"approve_with_notes"\` when there are 0 \`"blocking"\` and >=1 \`"risk"\` findings, and \`"changes_requested"\` ONLY if you uncovered a \`"blocking"\` correctness bug.
 3. CRITICAL OUTPUT FORMAT: Your FINAL response MUST be ONLY a single valid JSON object (wrapped in \`\`\`json ... \`\`\` or raw JSON) matching this exact schema — do NOT respond with plain prose outside JSON:
 {
   "verdict": "lgtm" | "approve_with_notes" | "changes_requested",
@@ -1172,7 +1173,23 @@ export function parseReviewResponse(
   const parsedJson = extractBalancedReviewJson(trimmed);
 
   if (parsedJson) {
-    const findings = extractFindingsFromJson(parsedJson, defaultSev);
+    let findings = extractFindingsFromJson(parsedJson, defaultSev);
+    const rawVerdictStr = String(parsedJson.verdict || "").toLowerCase().trim();
+    const rawMarkdown =
+      typeof parsedJson.markdown_report === "string" &&
+      parsedJson.markdown_report.trim()
+        ? parsedJson.markdown_report.trim()
+        : "";
+    // If model omitted/emptied `findings` in JSON while placing structured findings inside `markdown_report`, recover them.
+    if (
+      findings.length === 0 &&
+      rawMarkdown &&
+      rawVerdictStr !== "lgtm" &&
+      rawVerdictStr !== "approve" &&
+      rawVerdictStr !== "pass"
+    ) {
+      findings = parseMarkdownFindings(rawMarkdown);
+    }
     const verdict = normalizeVerdict(parsedJson.verdict, findings);
     const consensusStatus = normalizeConsensusStatus(
       parsedJson.consensus_status ?? parsedJson.status,
@@ -1188,10 +1205,7 @@ export function parseReviewResponse(
           : `Review completed with ${findings.length} finding(s).`;
 
     const markdownReport =
-      typeof parsedJson.markdown_report === "string" &&
-      parsedJson.markdown_report.trim()
-        ? parsedJson.markdown_report.trim()
-        : buildFallbackMarkdown(verdict, summary, findings);
+      rawMarkdown || buildFallbackMarkdown(verdict, summary, findings);
 
     return {
       verdict,
@@ -1206,19 +1220,28 @@ export function parseReviewResponse(
   // Fallback: model replied in Markdown prose instead of JSON.
   // Parse structured P0/P1/P2/P3 or Blocking/Risk/Suggestion findings cleanly!
   const mdFindings = parseMarkdownFindings(trimmed);
+  const headWindow = trimmed.slice(0, 400);
   const looksLgtm =
     mdFindings.length === 0 &&
-    (/^\s*(?:#*\s*)?lgtm\b/i.test(trimmed) ||
-      /\bno (?:blocking )?(?:bugs|issues)\b/i.test(trimmed.slice(0, 300)));
+    (/^\s*(?:#*\s*)?(?:\*\*)?lgtm\b/i.test(headWindow) ||
+      /\blooks good(?:\s+to\s+me)?\b/i.test(headWindow) ||
+      /\bno\s+(?:blocking\s+)?(?:bugs|issues|defects|problems|risks|findings|errors)\b/i.test(
+        headWindow,
+      ) ||
+      /\bfound\s+no\s+(?:blocking\s+)?(?:bugs|issues|defects|problems|risks|vulnerabilities)\b/i.test(
+        headWindow,
+      ) ||
+      /(?:未发现|没有发现|无|不存在)\s*(?:任何)?(?:阻塞性?|明显|严重|高危)?(?:Bug|问题|缺陷|风险|隐患)/i.test(
+        headWindow,
+      ) ||
+      /总体(?:正常|良好|没问题|无问题)|审查通过/.test(headWindow));
 
   let verdict: ReviewVerdict;
   if (mdFindings.some((f) => f.severity === "blocking")) {
     verdict = "changes_requested";
   } else if (mdFindings.some((f) => f.severity === "risk")) {
     verdict = "approve_with_notes";
-  } else if (looksLgtm) {
-    verdict = "lgtm";
-  } else if (mdFindings.length > 0) {
+  } else if (looksLgtm || mdFindings.length > 0) {
     verdict = "lgtm";
   } else {
     verdict = "approve_with_notes";
@@ -1468,29 +1491,49 @@ function parseMarkdownFindings(md: string): ReviewFinding[] {
 }
 
 function detectExplicitSeverity(text: string): FindingSeverity | null {
-  const head = text.slice(0, 90);
+  // Match explicit severity tags ONLY at the leading prefix of a heading/bullet
+  // so prose words like "避免阻塞" or "[RISK] may cause severe blocking" are never misclassified!
+  const cleaned = text
+    .trim()
+    .replace(/^(?:\d+[.)]\s*)?/, "")
+    .replace(/^(?:[*_`~]+)\s*/, "")
+    .replace(/^[\[【(（]\s*/, "")
+    .replace(/^(?:[*_`~]+)\s*/, "");
+
+  const prefixMatch =
+    /^(P0|P1|P2|P3|P4|blocking|blocker|critical|severe|risk|warning|warn|medium|suggestion|recommendation|proposal|optimization|nit|low|info|阻塞|严重|高危|风险|警告|中危|隐患|建议|优化|方案|低危)(?=$|[\s\]】)）*_`~·:：\-—|/])/i.exec(
+      cleaned,
+    );
+  if (!prefixMatch) return null;
+
+  const token = prefixMatch[1].toLowerCase();
   if (
-    /(?:^|[\s*[(\[])(?:P0|P1|blocking|blocker|critical|severe)(?:\b|[\s*\])·:—-])|(?:阻塞|严重|高危)/i.test(
-      head,
-    )
+    token === "p0" ||
+    token === "p1" ||
+    token === "blocking" ||
+    token === "blocker" ||
+    token === "critical" ||
+    token === "severe" ||
+    token === "阻塞" ||
+    token === "严重" ||
+    token === "高危"
   ) {
     return "blocking";
   }
   if (
-    /(?:^|[\s*[(\[])(?:P2|risk|warning|medium|high)(?:\b|[\s*\])·:—-])|(?:风险|警告|中危|隐患)/i.test(
-      head,
-    )
+    token === "p2" ||
+    token === "risk" ||
+    token === "warning" ||
+    token === "warn" ||
+    token === "medium" ||
+    token === "风险" ||
+    token === "警告" ||
+    token === "中危" ||
+    token === "隐患"
   ) {
     return "risk";
   }
-  if (
-    /(?:^|[\s*[(\[])(?:P3|P4|suggestion|recommendation|proposal|optimization|nit|low|info)(?:\b|[\s*\])·:—-])|(?:建议|优化|方案|低危)/i.test(
-      head,
-    )
-  ) {
-    return "suggestion";
-  }
-  return null;
+  return "suggestion";
 }
 
 function stripLeadingSeverityTag(text: string): string {
@@ -1874,31 +1917,28 @@ function normalizeVerdict(
   raw: unknown,
   findings: ReviewFinding[],
 ): ReviewVerdict {
+  const hasBlocking = findings.some((f) => f.severity === "blocking");
+  const hasRisk = findings.some((f) => f.severity === "risk");
+
+  // Always keep verdict strictly consistent with actual structured findings:
+  // - >=1 blocking -> changes_requested (red)
+  // - 0 blocking & >=1 risk -> approve_with_notes (yellow; never red blocking when blocking=0!)
+  // - 0 blocking & 0 risk & >=1 suggestion -> lgtm (green; optional suggestions do not block or warn)
+  if (hasBlocking) {
+    return "changes_requested";
+  }
+  if (hasRisk) {
+    return "approve_with_notes";
+  }
+  if (findings.length > 0) {
+    return "lgtm";
+  }
+
+  // Zero structured findings: never emit red `changes_requested` when blocking_count === 0
   const s = String(raw || "")
     .toLowerCase()
     .trim();
   if (s === "changes_requested" || s === "request_changes" || s === "block") {
-    return "changes_requested";
-  }
-  if (s === "approve_with_notes" || s === "comment" || s === "warn") {
-    if (findings.some((f) => f.severity === "blocking")) {
-      return "changes_requested";
-    }
-    return "approve_with_notes";
-  }
-  if (s === "lgtm" || s === "approve" || s === "pass") {
-    if (findings.some((f) => f.severity === "blocking")) {
-      return "changes_requested";
-    }
-    if (findings.some((f) => f.severity === "risk")) {
-      return "approve_with_notes";
-    }
-    return "lgtm";
-  }
-  if (findings.some((f) => f.severity === "blocking")) {
-    return "changes_requested";
-  }
-  if (findings.some((f) => f.severity === "risk")) {
     return "approve_with_notes";
   }
   return "lgtm";

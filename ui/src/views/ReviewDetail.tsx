@@ -13,7 +13,7 @@ import {
   useToast,
 } from "../components/primitives";
 import { Icon } from "../icons";
-import { CONSENSUS_META, REVIEW_TYPE_META, SEVERITY_META, VERDICT_META, protocolMeta } from "../lib/meta";
+import { CONSENSUS_META, REVIEW_TYPE_META, SEVERITY_META, VERDICT_META, protocolMeta, resolveReviewDisplay } from "../lib/meta";
 
 type DetailTab = "discussion" | "findings" | "report" | "trace";
 
@@ -33,19 +33,19 @@ export function ReviewDetail({
   const [tab, setTab] = useState<DetailTab>(
     hasRounds ? "discussion" : record.findings.length ? "findings" : "report",
   );
-  const v = VERDICT_META[record.verdict];
+  const display = resolveReviewDisplay({
+    review_type: record.review_type,
+    verdict: record.verdict,
+    consensus_status: record.consensus_status,
+    blocking_count: record.blocking_count,
+    risk_count: record.risk_count,
+    suggestion_count: record.suggestion_count,
+  });
   const rType = REVIEW_TYPE_META[record.review_type ?? "code"];
-  const consensusMeta = record.consensus_status
-    ? CONSENSUS_META[record.consensus_status]
-    : null;
   const verdictText =
-    record.review_type === "discuss" && consensusMeta
-      ? `${consensusMeta.label}${record.round && record.max_rounds ? ` · ${record.round}/${record.max_rounds} 轮` : ""}`
-      : record.review_type === "advice" &&
-          record.verdict !== "changes_requested" &&
-          record.suggestion_count > 0
-        ? "建议已生成"
-        : v.label;
+    record.review_type === "discuss" && record.round && record.max_rounds
+      ? `${display.label} · ${record.round}/${record.max_rounds} 轮`
+      : display.label;
 
   const grouped = useMemo(() => {
     const order: FindingSeverity[] = ["blocking", "risk", "suggestion"];
@@ -99,9 +99,9 @@ export function ReviewDetail({
       )}
 
       {!compact && (
-      <div className={`verdict-hero tone-${v.tone}`}>
+      <div className={`verdict-hero tone-${display.tone}`}>
         <div className="verdict-line">
-          <Icon name={v.icon} size={18} className="verdict-icon" />
+          <Icon name={display.icon} size={18} className="verdict-icon" />
           <span className="verdict-label">{verdictText}</span>
           <div className="verdict-counts">
             <Count n={record.blocking_count} label="阻塞" tone="danger" />

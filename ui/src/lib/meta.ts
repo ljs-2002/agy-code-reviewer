@@ -171,3 +171,156 @@ export const CONSENSUS_META: Record<
   needs_reply: { label: "待回复", tone: "warning", icon: "alert" },
   converged: { label: "已收敛", tone: "success", icon: "circleCheck" },
 };
+
+export interface ResolvedReviewDisplay {
+  effectiveVerdict: ReviewVerdict;
+  tone: Tone;
+  icon: IconName;
+  crcIcon: "circle-check" | "circle-x" | "alert" | "info";
+  cardModifier: "crc--lgtm" | "crc--changes" | "crc--changes is-blocking" | "crc--info";
+  label: string;
+  shortLabel: string;
+  isClean: boolean;
+}
+
+/**
+ * Single source of truth for review/discussion status color, icon, and label across
+ * InlineReview, HistoryView, and ReviewDetail so color, icon, counts, and text NEVER contradict.
+ */
+export function resolveReviewDisplay(input: {
+  review_type?: ReviewType;
+  verdict?: ReviewVerdict;
+  consensus_status?: ConsensusStatus;
+  blocking_count: number;
+  risk_count: number;
+  suggestion_count: number;
+}): ResolvedReviewDisplay {
+  const b = Math.max(0, input.blocking_count || 0);
+  const r = Math.max(0, input.risk_count || 0);
+  const s = Math.max(0, input.suggestion_count || 0);
+
+  const effectiveVerdict: ReviewVerdict =
+    b > 0
+      ? "changes_requested"
+      : r > 0
+        ? "approve_with_notes"
+        : s > 0
+          ? "lgtm"
+          : input.verdict === "approve_with_notes"
+            ? "approve_with_notes"
+            : "lgtm";
+
+  // 1. Multi-round Discussion: driven strictly by consensus_status
+  if (input.review_type === "discuss" && input.consensus_status) {
+    if (input.consensus_status === "converged") {
+      return {
+        effectiveVerdict,
+        tone: "success",
+        icon: "circleCheck",
+        crcIcon: "circle-check",
+        cardModifier: "crc--lgtm",
+        label: "讨论已收敛",
+        shortLabel: "已收敛",
+        isClean: true,
+      };
+    }
+    if (input.consensus_status === "needs_reply") {
+      return {
+        effectiveVerdict,
+        tone: "warning",
+        icon: "alert",
+        crcIcon: "alert",
+        cardModifier: "crc--changes",
+        label: "等待回复",
+        shortLabel: "待回复",
+        isClean: false,
+      };
+    }
+    return {
+      effectiveVerdict,
+      tone: "info",
+      icon: "circleDot",
+      crcIcon: "info",
+      cardModifier: "crc--info",
+      label: "讨论进行中",
+      shortLabel: "讨论中",
+      isClean: false,
+    };
+  }
+
+  // 2. Technical Advice: clean suggestions render as calm info (blue), never warning (yellow)
+  if (input.review_type === "advice") {
+    if (b > 0) {
+      return {
+        effectiveVerdict: "changes_requested",
+        tone: "danger",
+        icon: "circleX",
+        crcIcon: "circle-x",
+        cardModifier: "crc--changes is-blocking",
+        label: "存在阻塞问题",
+        shortLabel: "需修改",
+        isClean: false,
+      };
+    }
+    if (r > 0) {
+      return {
+        effectiveVerdict: "approve_with_notes",
+        tone: "warning",
+        icon: "alert",
+        crcIcon: "alert",
+        cardModifier: "crc--changes",
+        label: s > 0 ? "建议已生成（含风险）" : "存在风险提醒",
+        shortLabel: "有风险",
+        isClean: false,
+      };
+    }
+    if (s > 0) {
+      return {
+        effectiveVerdict: "lgtm",
+        tone: "info",
+        icon: "info",
+        crcIcon: "info",
+        cardModifier: "crc--info",
+        label: "建议已生成",
+        shortLabel: "已出建议",
+        isClean: true,
+      };
+    }
+  }
+
+  // 3. Code & Plan Reviews: strictly aligned with effectiveVerdict (never red when blocking=0)
+  if (effectiveVerdict === "changes_requested") {
+    return {
+      effectiveVerdict,
+      tone: "danger",
+      icon: "circleX",
+      crcIcon: "circle-x",
+      cardModifier: "crc--changes is-blocking",
+      label: "需要修改",
+      shortLabel: "需修改",
+      isClean: false,
+    };
+  }
+  if (effectiveVerdict === "approve_with_notes") {
+    return {
+      effectiveVerdict,
+      tone: "warning",
+      icon: r > 0 ? "alert" : "circleDot",
+      crcIcon: "alert",
+      cardModifier: "crc--changes",
+      label: r > 0 ? "有风险提醒" : "通过（有备注）",
+      shortLabel: "有备注",
+      isClean: false,
+    };
+  }
+  return {
+    effectiveVerdict: "lgtm",
+    tone: "success",
+    icon: "circleCheck",
+    crcIcon: "circle-check",
+    cardModifier: "crc--lgtm",
+    label: "LGTM",
+    shortLabel: "LGTM",
+    isClean: true,
+  };
+}

@@ -12,6 +12,7 @@ import type {
 } from "../../../shared/types";
 import { Spinner, useToast } from "../components/primitives";
 import { useBridge } from "../lib/bridge";
+import { resolveReviewDisplay } from "../lib/meta";
 import { ReviewDetail } from "./ReviewDetail";
 
 export interface ReviewInput {
@@ -244,7 +245,7 @@ function CrcIcon({
   name,
   size = 13,
 }: {
-  name: "x" | "chev" | "circle-check" | "circle-x" | "alert" | "slash" | "bell" | "trash";
+  name: "x" | "chev" | "circle-check" | "circle-x" | "alert" | "info" | "slash" | "bell" | "trash";
   size?: number;
 }) {
   return (
@@ -267,6 +268,12 @@ function CrcIcon({
         <>
           <path d="M10.3 4.6 3.2 17a2 2 0 0 0 1.7 3h14.2a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0Z" />
           <path d="M12 9.5v4M12 16.8h.01" />
+        </>
+      )}
+      {name === "info" && (
+        <>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 11.2v4.6M12 8.2h.01" />
         </>
       )}
       {name === "slash" && (
@@ -509,6 +516,12 @@ export function InlineReview({
                 status: "done",
                 model: r.model,
                 mode: r.mode,
+                review_type: r.review_type ?? prev.review_type,
+                session_id: r.session_id,
+                round: r.round,
+                max_rounds: r.max_rounds,
+                consensus_status: r.consensus_status,
+                open_questions: r.open_questions,
                 verdict: r.verdict,
                 summary: r.summary,
                 blocking_count: r.blocking_count,
@@ -607,22 +620,21 @@ export function InlineReview({
     }
   };
 
-  // Determine card modifier class matching design/inline-card-preview.html 1:1
-  const isLgtm =
-    snap.status === "done" &&
-    snap.verdict === "lgtm" &&
-    snap.blocking_count === 0 &&
-    snap.risk_count === 0;
-  const isBlocking =
-    snap.status === "done" &&
-    (snap.verdict === "changes_requested" || snap.blocking_count > 0);
+  // Unified status resolution: color, icon, and label are locked to the exact same decision branch
+  const display = resolveReviewDisplay({
+    review_type: snap.review_type,
+    verdict: snap.verdict,
+    consensus_status: snap.consensus_status,
+    blocking_count: snap.blocking_count,
+    risk_count: snap.risk_count,
+    suggestion_count: snap.suggestion_count,
+  });
 
   let cardClass = "crc";
   if (snap.status === "running") cardClass += " crc--running";
   else if (snap.status === "failed") cardClass += " crc--failed";
   else if (snap.status === "cancelled") cardClass += " crc--cancelled";
-  else if (isLgtm) cardClass += " crc--lgtm";
-  else cardClass += isBlocking ? " crc--changes is-blocking" : " crc--changes";
+  else cardClass += ` ${display.cardModifier}`;
 
   const modeLabel =
     snap.mode === "quick"
@@ -748,31 +760,8 @@ export function InlineReview({
             <>
               <div className="crc-status-row">
                 <span className="crc-badge">
-                  <CrcIcon
-                    name={
-                      isLgtm
-                        ? "circle-check"
-                        : isBlocking
-                          ? "circle-x"
-                          : "alert"
-                    }
-                    size={13}
-                  />
-                  {snap.review_type === "discuss" && snap.consensus_status
-                    ? snap.consensus_status === "converged"
-                      ? "讨论已收敛"
-                      : snap.consensus_status === "needs_reply"
-                        ? "等待回复"
-                        : "讨论进行中"
-                    : isLgtm
-                      ? snap.review_type === "advice" && snap.suggestion_count > 0
-                        ? "建议已生成"
-                        : "LGTM"
-                      : snap.verdict === "changes_requested" || isBlocking
-                        ? "需要修改"
-                        : snap.review_type === "advice"
-                          ? "建议已生成"
-                          : "通过（有备注）"}
+                  <CrcIcon name={display.crcIcon} size={13} />
+                  {display.label}
                 </span>
                 <span
                   className="crc-counts"
@@ -796,11 +785,11 @@ export function InlineReview({
                 </span>
               </div>
               <p
-                className={`crc-summary${isLgtm ? " crc-summary--muted" : ""}`}
+                className={`crc-summary${display.isClean ? " crc-summary--muted" : ""}`}
               >
                 {renderInlineCode(
                   snap.summary ||
-                    (isLgtm
+                    (display.isClean
                       ? "未发现阻塞性问题或明显风险。"
                       : "审查已完成，请查看完整报告。"),
                 )}

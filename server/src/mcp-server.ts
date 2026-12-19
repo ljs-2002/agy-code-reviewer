@@ -82,7 +82,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   const server = new McpServer(
     {
       name: "code-reviewer",
-      version: "1.4.0",
+      version: "1.4.1",
     },
     {
       capabilities: {

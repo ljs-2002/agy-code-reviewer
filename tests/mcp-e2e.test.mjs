@@ -1715,3 +1715,180 @@ test("Multi-Round Discussion Session: round countdown, open_questions, folded me
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Verdict & Severity Consistency: no blocking-when-zero, clean LGTM detection, prefix-only Markdown severity, and legacy history reconciliation", async () => {
+  let reqNum = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        reqNum++;
+        let content;
+        if (reqNum === 1) {
+          // Case 1: Model returned verdict="changes_requested" with 0 blocking and 2 risk findings!
+          content = JSON.stringify({
+            verdict: "changes_requested",
+            summary: "Two medium risks found, no blocking bugs.",
+            findings: [
+              { severity: "risk", title: "Retry jitter missing", file: "src/calc.js", line: 4, detail: "Fixed backoff could bunch retries." },
+              { severity: "risk", title: "Division error message lacks context", file: "src/calc.js", line: 5, detail: "Caller cannot tell which field was zero." },
+            ],
+            markdown_report: "## Risks\n\nTwo risks found.",
+          });
+        } else if (reqNum === 2) {
+          // Case 2: Model returned verdict="approve_with_notes" with 0 blocking, 0 risk, only [Defensive] suggestion
+          content = JSON.stringify({
+            verdict: "approve_with_notes",
+            summary: "Logic is correct; only one optional defensive guardrail.",
+            findings: [
+              { severity: "suggestion", title: "[Defensive] Guard NaN inputs", file: "src/calc.js", line: 4, detail: "Optional defensive guard." },
+            ],
+            markdown_report: "## Suggestions\n\nOptional defensive guard.",
+          });
+        } else if (reqNum === 3) {
+          // Case 3: Chinese LGTM prose mentioning "阻塞" in negated form -> must stay LGTM with 0 findings!
+          content = "总体正常，未发现阻塞性问题或明显风险。当前改动与现有接口保持一致。";
+        } else {
+          // Case 4: Markdown [RISK] & [SUGGESTION] items whose text mentions "阻塞" / "blocking" / "severe"
+          content = [
+            "Review notes:",
+            "",
+            "- **[RISK] Worker queue saturation may cause severe blocking** (`src/calc.js:4`)",
+            "  - High burst traffic can stall the queue.",
+            "- **[SUGGESTION] Async flush avoids blocking main thread** (`src/calc.js:5`)",
+            "  - Optional latency improvement.",
+          ].join("\n");
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-verdict-data-"));
+  const repoDir = createTempGitRepo();
+
+  // Seed a legacy inconsistent history record on disk (verdict=changes_requested, blocking=0, risk=3)
+  const historyDir = path.join(dataDir, "history");
+  fs.mkdirSync(historyDir, { recursive: true });
+  const legacyId = "rev_20261213000000_legacy";
+  fs.writeFileSync(
+    path.join(historyDir, `${legacyId}.json`),
+    JSON.stringify({
+      id: legacyId,
+      created_at: "2026-12-13T00:00:00.000Z",
+      repo_path: repoDir,
+      intent: "Legacy mismatched verdict record",
+      mode: "deep",
+      review_type: "code",
+      profile_id: "p1",
+      profile_name: "Legacy",
+      protocol: "openai_chat",
+      model: "gpt-5.4",
+      verdict: "changes_requested",
+      summary: "Only risk items present.",
+      blocking_count: 0,
+      risk_count: 3,
+      suggestion_count: 0,
+      turns: 2,
+      duration_ms: 1200,
+      findings: [
+        { severity: "risk", title: "R1", detail: "d1" },
+        { severity: "risk", title: "R2", detail: "d2" },
+        { severity: "risk", title: "R3", detail: "d3" },
+      ],
+      full_markdown: "# Legacy",
+      compact_text: "",
+      tool_trace: [],
+    }),
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "verdict-test", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Verdict Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-verdict-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    const runQuick = async (intent) => {
+      const start = await client.callTool({
+        name: "cross_review",
+        arguments: { repo_path: repoDir, intent, mode: "quick" },
+      });
+      await execFileAsync(
+        PYTHON_BIN,
+        [WAIT_SCRIPT, start.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+        { timeout: 15_000 },
+      );
+      const prog = (await client.callTool({ name: "get_job_progress", arguments: { job_id: start.structuredContent.job_id } })).structuredContent.job;
+      return (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: prog.review_id } })).structuredContent.record;
+    };
+
+    // Case 1: 0 blocking + 2 risk -> MUST be approve_with_notes (never changes_requested)
+    const r1 = await runQuick("Case 1");
+    assert.equal(r1.blocking_count, 0);
+    assert.equal(r1.risk_count, 2);
+    assert.equal(r1.verdict, "approve_with_notes");
+
+    // Case 2: 0 blocking + 0 risk + 1 suggestion -> MUST be lgtm
+    const r2 = await runQuick("Case 2");
+    assert.equal(r2.blocking_count, 0);
+    assert.equal(r2.risk_count, 0);
+    assert.equal(r2.suggestion_count, 1);
+    assert.equal(r2.verdict, "lgtm");
+
+    // Case 3: Chinese LGTM prose mentioning "阻塞" -> MUST be lgtm with 0 findings
+    const r3 = await runQuick("Case 3");
+    assert.equal(r3.findings.length, 0);
+    assert.equal(r3.blocking_count, 0);
+    assert.equal(r3.verdict, "lgtm");
+
+    // Case 4: [RISK]/[SUGGESTION] mentioning "blocking"/"severe" -> MUST NOT be promoted to blocking
+    const r4 = await runQuick("Case 4");
+    assert.equal(r4.blocking_count, 0);
+    assert.equal(r4.risk_count, 1);
+    assert.equal(r4.suggestion_count, 1);
+    assert.equal(r4.verdict, "approve_with_notes");
+
+    // Case 5: Legacy history record on disk reconciled on read & filter!
+    const legacyDetail = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: legacyId } })).structuredContent.record;
+    assert.equal(legacyDetail.verdict, "approve_with_notes");
+    const legacyCard = await client.callTool({ name: "show_review_result", arguments: { review_id: legacyId } });
+    assert.equal(legacyCard.structuredContent.verdict, "approve_with_notes");
+    const changesFiltered = (await client.callTool({ name: "app_list_history", arguments: { verdict: "changes_requested" } })).structuredContent;
+    assert.equal(changesFiltered.total, 0, "Zero-blocking records must NOT appear under changes_requested filter");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

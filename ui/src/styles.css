@@ -1514,6 +1514,10 @@ textarea {
   border-color: var(--cr-danger-border);
   background: color-mix(in srgb, var(--cr-danger) 6%, var(--cr-bg));
 }
+.verdict-hero.tone-info {
+  border-color: var(--cr-info-border);
+  background: color-mix(in srgb, var(--cr-info) 6%, var(--cr-bg));
+}
 .verdict-hero,
 .verdict-hero .verdict-summary {
   color: var(--cr-text);
@@ -1532,6 +1536,9 @@ textarea {
 }
 .verdict-hero.tone-danger .verdict-icon {
   color: var(--cr-danger);
+}
+.verdict-hero.tone-info .verdict-icon {
+  color: var(--cr-info);
 }
 .verdict-label {
   font-size: 14px;
@@ -2207,6 +2214,7 @@ textarea {
 .crc--changes   { --crc-accent: var(--crc-warning); --crc-accent-bg: var(--crc-warning-bg); --crc-accent-bd: var(--crc-warning-bd); }
 .crc--changes.is-blocking { --crc-accent: var(--crc-danger); --crc-accent-bg: var(--crc-danger-bg); --crc-accent-bd: var(--crc-danger-bd); }
 .crc--lgtm      { --crc-accent: var(--crc-success); --crc-accent-bg: var(--crc-success-bg); --crc-accent-bd: var(--crc-success-bd); }
+.crc--info      { --crc-accent: var(--crc-info);    --crc-accent-bg: var(--crc-info-bg);    --crc-accent-bd: var(--crc-info-bd); }
 .crc--failed    { --crc-accent: var(--crc-danger);  --crc-accent-bg: var(--crc-danger-bg);  --crc-accent-bd: var(--crc-danger-bd); }
 .crc--cancelled { --crc-accent: var(--crc-text-3);  --crc-accent-bg: var(--crc-bg-2);       --crc-accent-bd: var(--crc-border); }
 
@@ -2526,7 +2534,7 @@ textarea {
   white-space: nowrap;
 }
 .crc-hint--warn {
-  color: var(--crc-warn);
+  color: var(--crc-warning);
 }
 
 .crc-btn {

@@ -14,7 +14,7 @@ import {
 } from "../components/primitives";
 import { Icon } from "../icons";
 import { useBridge } from "../lib/bridge";
-import { CONSENSUS_META, REVIEW_TYPE_META, VERDICT_META } from "../lib/meta";
+import { CONSENSUS_META, REVIEW_TYPE_META, resolveReviewDisplay } from "../lib/meta";
 import { ReviewDetail } from "./ReviewDetail";
 
 const PAGE = 30;
@@ -440,7 +440,14 @@ function HistoryItem({
   wide: boolean;
   onClick: () => void;
 }) {
-  const v = VERDICT_META[item.verdict];
+  const display = resolveReviewDisplay({
+    review_type: item.review_type,
+    verdict: item.verdict,
+    consensus_status: item.consensus_status,
+    blocking_count: item.blocking_count,
+    risk_count: item.risk_count,
+    suggestion_count: item.suggestion_count,
+  });
   const repoName = item.repo_path.split(/[\\/]/).filter(Boolean).pop() ?? item.repo_path;
   return (
     <div
@@ -461,8 +468,8 @@ function HistoryItem({
           {checked && <Icon name="check" size={11} />}
         </span>
       )}
-      <span className={`hitem-icon tone-${v.tone}`} title={v.label}>
-        <Icon name={v.icon} size={15} />
+      <span className={`hitem-icon tone-${display.tone}`} title={display.label}>
+        <Icon name={display.icon} size={15} />
       </span>
       <div className="hitem-main">
         <div className="hitem-intent">{item.intent}</div>
