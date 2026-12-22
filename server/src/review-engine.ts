@@ -155,8 +155,9 @@ Rules:
      * \`"target": "needs_user"\`: genuine product/business/experiment priorities or external constraints that cannot be determined from code and require the human user's decision.
 3. **Round Budget Awareness & Convergence**:
    - Every round message tells you \`Round r/N (N-r rounds remaining)\`. Pace your discussion accordingly.
-   - If you and your partner have reached a solid, actionable consensus with no unresolved questions, set \`"consensus_status": "converged"\` and \`"open_questions": []\`.
-   - If you have concrete questions, counter-proposals, or unresolved trade-offs that warrant another round, set \`"consensus_status": "needs_reply"\` (or \`"open"\`).
+   - Do **NOT** rush to \`"converged"\` out of politeness, to save rounds, or merely because your partner hints at wrapping up.
+   - Keep \`"consensus_status": "needs_reply"\` (or \`"open"\`) whenever key assumptions or claims remain unverified, important failure modes or trade-offs have not been stress-tested, or substantive disagreements remain.
+   - Set \`"consensus_status": "converged"\` and \`"open_questions": []\` ONLY when key assumptions are verified, core trade-offs have been directly addressed, and another round would add no material technical value.
    - On the FINAL round (\`N/N\`), ALWAYS synthesize the best agreed plan, note any residual trade-offs concisely, set \`"consensus_status": "converged"\`, and leave \`"open_questions": []\`.
 4. **Severity & Structure**:
    - \`"suggestion"\`: Concrete design proposals, refined options, or agreed architectural steps (with substantive \`detail\` and actionable \`suggestion\`).
@@ -1051,7 +1052,7 @@ function buildRoundCountdownNote(
   if (remaining === 1) {
     return `Discussion Progress: Round ${currentRound}/${maxRounds} (1 round remaining after this). Focus on resolving remaining disagreements and narrowing toward a concrete consensus.`;
   }
-  return `Discussion Progress: Round ${currentRound}/${maxRounds} (${remaining} rounds remaining after this).`;
+  return `Discussion Progress: Round ${currentRound}/${maxRounds} (${remaining} rounds remaining after this). Do NOT rush to converge early; focus on verifying assumptions, challenging weak spots, and stress-testing trade-offs while rounds remain.`;
 }
 
 function formatAccessPolicyNotice(policy: {
@@ -2145,7 +2146,7 @@ export function formatCompactReviewText(params: {
     } else if (remaining === 1) {
       budgetHint = `Round Budget: 1 round remaining — reply via cross_review(session_id="${params.sessionId}", ...) to converge and close cleanly.`;
     } else {
-      budgetHint = `Next: Reply via cross_review(session_id="${params.sessionId}", ...) to continue, or call show_review_result(review_id="${params.sessionId}") if you already agree.`;
+      budgetHint = `Next: Verify claims against the repo and push back on weak assumptions or untested trade-offs via cross_review(session_id="${params.sessionId}", ...); do not force early convergence while key premises remain unverified.`;
     }
 
     const reserved =

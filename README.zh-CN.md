@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.5.0-10b981?style=flat-square" alt="Version 1.5.0" />
+    <img src="https://img.shields.io/badge/version-1.5.1-10b981?style=flat-square" alt="Version 1.5.1" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -97,7 +97,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.5.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.5.1.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -162,7 +162,7 @@ npm test            # 运行全部 9 组异步 MCP E2E 与安全回归测试
 npm run pack        # 构建、同步并打包 release/code-reviewer-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v1.5.0 && git push origin v1.5.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+推送版本标签（例如 `git tag v1.5.1 && git push origin v1.5.1`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 前后端接口契约详见 [UI_CONTRACT.md](UI_CONTRACT.md)。
 
