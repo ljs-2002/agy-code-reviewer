@@ -157,6 +157,7 @@ const ICONS = {
     </>
   ),
   arrowUpRight: P("M8 16 16 8M9.5 8H16v6.5"),
+  shield: P("M12 3.5 5 6.5v5.3c0 4.6 3 8.1 7 9.7 4-1.6 7-5.1 7-9.7V6.5l-7-3Z"),
 } as const;
 
 export type IconName = keyof typeof ICONS;

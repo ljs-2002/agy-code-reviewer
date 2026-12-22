@@ -10,6 +10,7 @@ import type {
   ProxyMode,
   ReasoningEffort,
 } from "../../shared/types.js";
+import { normalizePathPatterns } from "./repo-tools.js";
 
 export const DEFAULT_MAX_TOKENS = 4096;
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -219,6 +220,8 @@ export function toPublicProfile(p: ProfileStored): ProfilePublic {
       2,
       12,
     ),
+    allowed_paths: normalizePathPatterns(p.allowed_paths),
+    denied_paths: normalizePathPatterns(p.denied_paths),
     custom_headers: maskCustomHeaders(p.custom_headers),
     created_at: p.created_at,
     updated_at: p.updated_at,
@@ -243,6 +246,8 @@ export interface SaveProfileInput {
   max_turns?: number;
   max_duration_ms?: number;
   default_max_rounds?: number;
+  allowed_paths?: string[];
+  denied_paths?: string[];
   custom_headers?: Record<string, string>;
   set_active?: boolean;
 }
@@ -398,6 +403,14 @@ export class ConfigStore {
       !existing || sameUrlOrigin(baseUrl, existing.base_url),
     );
     const budget = computeSavedBudget(input, existing);
+    const nextAllowedPaths =
+      input.allowed_paths !== undefined
+        ? normalizePathPatterns(input.allowed_paths)
+        : normalizePathPatterns(existing?.allowed_paths);
+    const nextDeniedPaths =
+      input.denied_paths !== undefined
+        ? normalizePathPatterns(input.denied_paths)
+        : normalizePathPatterns(existing?.denied_paths);
 
     let saved: ProfileStored;
     let created = false;
@@ -475,6 +488,8 @@ export class ConfigStore {
           2,
           12,
         ),
+        allowed_paths: nextAllowedPaths.length > 0 ? nextAllowedPaths : undefined,
+        denied_paths: nextDeniedPaths.length > 0 ? nextDeniedPaths : undefined,
         custom_headers: sanitizedHeaders,
         updated_at: now,
       };
@@ -513,6 +528,8 @@ export class ConfigStore {
           2,
           12,
         ),
+        allowed_paths: nextAllowedPaths.length > 0 ? nextAllowedPaths : undefined,
+        denied_paths: nextDeniedPaths.length > 0 ? nextDeniedPaths : undefined,
         custom_headers: sanitizedHeaders,
         created_at: now,
         updated_at: now,

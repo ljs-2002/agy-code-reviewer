@@ -32,6 +32,8 @@ function pub(p: ProfileStored): ProfilePublic {
     max_turns: p.max_turns ?? 25,
     max_duration_ms: p.max_duration_ms ?? 360000,
     default_max_rounds: p.default_max_rounds ?? 6,
+    allowed_paths: p.allowed_paths ?? [],
+    denied_paths: p.denied_paths ?? [],
   };
 }
 
@@ -473,10 +475,25 @@ export function createMockBackend(): ToolCaller {
       const idx = profiles.findIndex((p) => p.id === a.id);
       if (idx >= 0) {
         const prev = profiles[idx];
-        profiles[idx] = { ...prev, ...a, api_key: a.api_key ? a.api_key : prev.api_key, updated_at: ts };
+        profiles[idx] = {
+          ...prev,
+          ...a,
+          allowed_paths: Array.isArray(a.allowed_paths) ? a.allowed_paths : prev.allowed_paths,
+          denied_paths: Array.isArray(a.denied_paths) ? a.denied_paths : prev.denied_paths,
+          api_key: a.api_key ? a.api_key : prev.api_key,
+          updated_at: ts,
+        };
         return { ok: true, created: false, profile: pub(profiles[idx]), active_profile_id: activeId };
       }
-      const p: ProfileStored = { ...a, id: `prof_${Math.random().toString(16).slice(2, 8)}`, api_key: a.api_key ?? "", created_at: ts, updated_at: ts } as ProfileStored;
+      const p: ProfileStored = {
+        ...a,
+        allowed_paths: Array.isArray(a.allowed_paths) ? a.allowed_paths : [],
+        denied_paths: Array.isArray(a.denied_paths) ? a.denied_paths : [],
+        id: `prof_${Math.random().toString(16).slice(2, 8)}`,
+        api_key: a.api_key ?? "",
+        created_at: ts,
+        updated_at: ts,
+      } as ProfileStored;
       profiles.push(p);
       if (!activeId) activeId = p.id;
       return { ok: true, created: true, profile: pub(p), active_profile_id: activeId };

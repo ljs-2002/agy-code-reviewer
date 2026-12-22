@@ -24,13 +24,19 @@ import type {
   ProviderConversationMessage,
   ProviderToolResult,
 } from "./providers/types.js";
-import { REPO_TOOL_DEFINITIONS, RepoSandbox } from "./repo-tools.js";
+import {
+  normalizePathPatterns,
+  REPO_TOOL_DEFINITIONS,
+  RepoSandbox,
+} from "./repo-tools.js";
 
 export interface CrossReviewRequest {
   repo_path: string;
   intent: string;
   focus?: string;
   files?: string[];
+  allowed_paths?: string[];
+  denied_paths?: string[];
   git_ref?: string;
   mode: ReviewMode;
   review_type?: ReviewType;
@@ -260,7 +266,36 @@ export async function runCrossReview(
     Boolean(existingSession),
   );
   const start = Date.now();
-  const sandbox = new RepoSandbox(req.repo_path);
+  const profileAllowed = normalizePathPatterns(req.profile.allowed_paths);
+  const profileDenied = normalizePathPatterns(req.profile.denied_paths);
+  const requestAllowed = normalizePathPatterns(
+    req.allowed_paths ?? existingSession?.allowed_paths,
+  );
+  const requestDenied = normalizePathPatterns(
+    req.denied_paths ?? existingSession?.denied_paths,
+  );
+  const mergedDenied = normalizePathPatterns([
+    ...profileDenied,
+    ...requestDenied,
+  ]);
+  const sandbox = new RepoSandbox(req.repo_path, {
+    profileAllowed,
+    requestAllowed,
+    denied: mergedDenied,
+  });
+  const effectiveAllowedForRecord =
+    requestAllowed.length > 0
+      ? requestAllowed
+      : profileAllowed.length > 0
+        ? profileAllowed
+        : undefined;
+  const effectiveDeniedForRecord =
+    mergedDenied.length > 0 ? mergedDenied : undefined;
+  const accessNotice = formatAccessPolicyNotice({
+    profileAllowed,
+    requestAllowed,
+    denied: mergedDenied,
+  });
   const reviewId = existingSession
     ? existingSession.id
     : historyStore.generateId(reviewType === "discuss" ? "ses" : "rev");
@@ -310,6 +345,7 @@ export async function runCrossReview(
         quickController.signal,
         currentRound,
         maxRounds,
+        accessNotice,
       );
       checkAborted();
       emit({
@@ -370,6 +406,7 @@ export async function runCrossReview(
       req,
       currentRound,
       maxRounds,
+      accessNotice,
     );
     const messages: ProviderConversationMessage[] = [
       ...priorMessages,
@@ -753,6 +790,8 @@ export async function runCrossReview(
     focus: req.focus ?? existingSession?.focus,
     git_ref: req.git_ref ?? existingSession?.git_ref,
     files: req.files ?? existingSession?.files,
+    allowed_paths: effectiveAllowedForRecord,
+    denied_paths: effectiveDeniedForRecord,
     mode: req.mode,
     review_type: reviewType,
     profile_id: req.profile.id,
@@ -1015,11 +1054,37 @@ function buildRoundCountdownNote(
   return `Discussion Progress: Round ${currentRound}/${maxRounds} (${remaining} rounds remaining after this).`;
 }
 
+function formatAccessPolicyNotice(policy: {
+  profileAllowed: string[];
+  requestAllowed: string[];
+  denied: string[];
+}): string | null {
+  const lines: string[] = [];
+  if (policy.profileAllowed.length > 0) {
+    lines.push(`- Profile allowlist (must match): ${policy.profileAllowed.join(", ")}`);
+  }
+  if (policy.requestAllowed.length > 0) {
+    lines.push(`- Task allowlist (must match): ${policy.requestAllowed.join(", ")}`);
+  }
+  if (policy.profileAllowed.length > 0 && policy.requestAllowed.length > 0) {
+    lines.push(`- Only files matching BOTH allowlists are accessible.`);
+  }
+  if (policy.denied.length > 0) {
+    lines.push(`- Denied (always blocked, overrides allowlists): ${policy.denied.join(", ")}`);
+  }
+  if (lines.length === 0) return null;
+  return [
+    "File Access Restrictions (enforced by sandbox tools):",
+    ...lines,
+  ].join("\n");
+}
+
 function buildDeepInitialPrompt(
   repoRoot: string,
   req: CrossReviewRequest,
   currentRound?: number,
   maxRounds?: number,
+  accessNotice?: string | null,
 ): string {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1045,6 +1110,9 @@ function buildDeepInitialPrompt(
   if (req.files && req.files.length > 0) {
     lines.push(`Target Files:\n${req.files.map((f) => `- ${f}`).join("\n")}`);
   }
+  if (accessNotice) {
+    lines.push("", accessNotice);
+  }
   const closing =
     reviewType === "discuss"
       ? "Engage directly with your partner's points, inspect any relevant repository files you need with read-only tools (never ask your partner to read files for you), and output ONLY the required structured JSON."
@@ -1063,6 +1131,7 @@ async function collectQuickContext(
   signal?: AbortSignal,
   currentRound?: number,
   maxRounds?: number,
+  accessNotice?: string | null,
 ): Promise<string> {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1077,6 +1146,7 @@ async function collectQuickContext(
   );
   if (req.focus) sections.push(`Focus Areas: ${req.focus}`);
   if (req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
+  if (accessNotice) sections.push("", accessNotice);
 
   if (reviewType === "code" || req.git_ref) {
     try {

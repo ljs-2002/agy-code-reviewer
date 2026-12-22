@@ -143,6 +143,14 @@ export function ProfilesView({
                       <Icon name="key" size={13} />
                     </span>
                   )}
+                  {(p.allowed_paths.length > 0 || p.denied_paths.length > 0) && (
+                    <span
+                      className="trail-ic"
+                      title={`已配置路径限制：白名单 ${p.allowed_paths.length} 条 · 黑名单 ${p.denied_paths.length} 条`}
+                    >
+                      <Icon name="shield" size={13} />
+                    </span>
+                  )}
                   {p.fast_mode && (
                     <span className="trail-ic" title="Fast 模式">
                       <Icon name="bolt" size={13} />
@@ -211,6 +219,8 @@ interface FormState {
   max_turns: string;
   max_duration_min: string;
   default_max_rounds: string;
+  allowed_paths_text: string;
+  denied_paths_text: string;
   max_tokens: string;
   timeout_s: string;
   headers: HeaderRow[];
@@ -239,10 +249,32 @@ function fromProfile(p?: ProfilePublic): FormState {
     max_turns: String(turns),
     max_duration_min: String(durMin),
     default_max_rounds: String(p?.default_max_rounds ?? 6),
+    allowed_paths_text: (p?.allowed_paths ?? []).join("\n"),
+    denied_paths_text: (p?.denied_paths ?? []).join("\n"),
     max_tokens: String(p?.max_tokens ?? 4096),
     timeout_s: String(Math.round((p?.timeout_ms ?? 120_000) / 1000)),
     headers: Object.entries(p?.custom_headers ?? {}).map(([k, v]) => ({ k, v })),
   };
+}
+
+function parsePathLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+}
+
+function validatePathLines(text: string): string | undefined {
+  for (const line of parsePathLines(text)) {
+    const normalized = line.replace(/\\/g, "/");
+    if (/^[a-zA-Z]:/.test(normalized)) {
+      return "请使用仓库相对路径，不支持盘符绝对路径";
+    }
+    if (normalized.split("/").some((seg) => seg === "..")) {
+      return "路径规则不能包含 .. 上级目录跳转";
+    }
+  }
+  return undefined;
 }
 
 type Errors = Partial<Record<keyof FormState, string>>;
@@ -273,6 +305,10 @@ function validate(f: FormState): Errors {
     const b = Number(f.thinking_budget);
     if (!Number.isInteger(b) || b < 1024 || b > 128000) e.thinking_budget = "1024 – 128000，留空按强度自动";
   }
+  const allowErr = validatePathLines(f.allowed_paths_text);
+  if (allowErr) e.allowed_paths_text = allowErr;
+  const denyErr = validatePathLines(f.denied_paths_text);
+  if (denyErr) e.denied_paths_text = denyErr;
   return e;
 }
 
@@ -398,6 +434,8 @@ function ProfileEditor({
             ? Math.round((Number(form.max_duration_min) || 0) * 60_000)
             : (BUDGET_PRESETS.find((b) => b.value === form.budget_preset)?.minutes ?? 6) * 60_000,
         default_max_rounds: Number(form.default_max_rounds) || 6,
+        allowed_paths: parsePathLines(form.allowed_paths_text),
+        denied_paths: parsePathLines(form.denied_paths_text),
         custom_headers: headersToRecord(form.headers),
       });
       // Reset local form & clear plaintext key immediately after successful save
@@ -787,6 +825,42 @@ function ProfileEditor({
             />
           </Field>
         </div>
+      </Section>
+
+      {/* File Access Control */}
+      <Section icon="shield" title="文件访问控制">
+        <Field
+          label="仅允许访问（白名单）"
+          htmlFor="f-allow-paths"
+          error={shownErrors.allowed_paths_text}
+          hint="每行一条相对路径、目录或通配符（如 src/**、*.ts）；留空表示不限。与单次 cross_review 的 allowed_paths 取交集（只能收窄，不会放宽）。"
+        >
+          <textarea
+            id="f-allow-paths"
+            className="input textarea mono"
+            rows={3}
+            spellCheck={false}
+            value={form.allowed_paths_text}
+            placeholder={"# 留空表示允许全部非敏感文件\nsrc/**\nshared/types.ts"}
+            onChange={(e) => set("allowed_paths_text", e.target.value)}
+          />
+        </Field>
+        <Field
+          label="禁止访问（黑名单）"
+          htmlFor="f-deny-paths"
+          error={shownErrors.denied_paths_text}
+          hint="每行一条规则，优先级高于白名单；与单次 cross_review 的 denied_paths 取并集。内置 .git 与 .env/.pem/.key 保护始终生效。"
+        >
+          <textarea
+            id="f-deny-paths"
+            className="input textarea mono"
+            rows={3}
+            spellCheck={false}
+            value={form.denied_paths_text}
+            placeholder={"# 示例：排除目录、文件或通配符\nsecrets/\n*.local.json"}
+            onChange={(e) => set("denied_paths_text", e.target.value)}
+          />
+        </Field>
       </Section>
 
       {/* Advanced */}

@@ -82,7 +82,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   const server = new McpServer(
     {
       name: "code-reviewer",
-      version: "1.4.1",
+      version: "1.5.0",
     },
     {
       capabilities: {
@@ -179,7 +179,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
     {
       title: "Cross-Model Review, Advice & Multi-Round Discussion",
       description:
-        "Start an independent background review, technical consultation, or multi-round two-way discussion using the configured external LLM API. Supports code/diff review ('code'), plan/architecture review ('plan'), optimization/design advice ('advice'), and multi-round collaborative discussion ('discuss' or continuing any prior review via session_id). PASS-BY-REFERENCE ONLY: pass only repo_path, concise intent/reply, and optional review_type/session_id/max_rounds/focus/files/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and wait_command.",
+        "Start an independent background review, technical consultation, or multi-round two-way discussion using the configured external LLM API. Supports code/diff review ('code'), plan/architecture review ('plan'), optimization/design advice ('advice'), and multi-round collaborative discussion ('discuss' or continuing any prior review via session_id). PASS-BY-REFERENCE ONLY: pass only repo_path, concise intent/reply, and optional review_type/session_id/max_rounds/focus/files/allowed_paths/denied_paths/git_ref/mode/profile. NEVER pass source code or diffs in arguments. Returns immediately (<1s) with status='running', job_id, and wait_command.",
       inputSchema: {
         repo_path: z
           .string()
@@ -205,6 +205,20 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           .optional()
           .describe(
             "Optional list of relative file paths inside repo_path to focus on.",
+          ),
+        allowed_paths: z
+          .array(z.string().min(1).max(260))
+          .max(60)
+          .optional()
+          .describe(
+            "Optional hard allowlist of repo-relative files, directories, or globs (e.g. 'src/**', 'app/auth.ts', '*.ts') that the external model is permitted to access. Intersects with the profile's allowed_paths (cannot widen profile restrictions).",
+          ),
+        denied_paths: z
+          .array(z.string().min(1).max(260))
+          .max(60)
+          .optional()
+          .describe(
+            "Optional hard denylist of repo-relative files, directories, or globs (e.g. 'secrets/', '*.env', 'src/proprietary.py') blocked from read_file, grep_search, list_files, and git_diff. Unions with the profile's denied_paths and always overrides allowlists.",
           ),
         git_ref: z
           .string()
@@ -283,6 +297,8 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           intent: args.intent,
           focus: args.focus,
           files: args.files,
+          allowed_paths: args.allowed_paths,
+          denied_paths: args.denied_paths,
           git_ref: args.git_ref,
           mode: args.mode ?? "deep",
           review_type: args.review_type ?? "code",
@@ -590,6 +606,8 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         max_turns: z.number().int().min(0).max(200).optional(),
         max_duration_ms: z.number().int().min(0).max(3600000).optional(),
         default_max_rounds: z.number().int().min(2).max(12).optional(),
+        allowed_paths: z.array(z.string().min(1).max(260)).max(100).optional(),
+        denied_paths: z.array(z.string().min(1).max(260)).max(100).optional(),
         custom_headers: z.record(z.string(), z.string()).optional(),
         set_active: z.boolean().optional(),
       },
@@ -871,6 +889,8 @@ function resolveDraftProfile(
     max_tokens: existing?.max_tokens ?? DEFAULT_MAX_TOKENS,
     timeout_ms: args.timeout_ms ?? existing?.timeout_ms ?? DEFAULT_TIMEOUT_MS,
     max_turns: existing?.max_turns ?? DEFAULT_MAX_TURNS,
+    allowed_paths: existing?.allowed_paths,
+    denied_paths: existing?.denied_paths,
     custom_headers: effectiveHeaders,
     created_at: existing?.created_at ?? now,
     updated_at: now,

@@ -1892,3 +1892,204 @@ test("Verdict & Severity Consistency: no blocking-when-zero, clean LGTM detectio
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("File Access Control (allowlist / denylist): profile + per-call enforcement across read_file, grep_search, list_files, git_diff, and --stat", async () => {
+  let turnNum = 0;
+  let firstPrompt = "";
+  const toolOutputs = {};
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        turnNum++;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+        if (turnNum === 1) {
+          firstPrompt = JSON.stringify(body.messages || []);
+          const calls = [
+            { id: "tc_read_calc", name: "read_file", args: { file_path: "src/calc.js" } },
+            { id: "tc_read_docs", name: "read_file", args: { file_path: "docs/notes.md" } },
+            { id: "tc_read_secret_algo", name: "read_file", args: { file_path: "src/secret_algo.js" } },
+            { id: "tc_read_other", name: "read_file", args: { file_path: "src/other.js" } },
+            { id: "tc_grep", name: "grep_search", args: { query: "MARKER" } },
+            { id: "tc_list", name: "list_files", args: { max_depth: 3 } },
+            { id: "tc_stat", name: "git_diff", args: { stat_only: true } },
+            { id: "tc_diff", name: "git_diff", args: {} },
+            { id: "tc_diff_denied", name: "git_diff", args: { file_path: "src/secret_algo.js" } },
+          ];
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: calls.map((c, idx) => ({
+                      index: idx,
+                      id: c.id,
+                      type: "function",
+                      function: {
+                        name: c.name,
+                        arguments: JSON.stringify(c.args),
+                      },
+                    })),
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        for (const m of body.messages || []) {
+          if (m.role === "tool" && m.tool_call_id) {
+            toolOutputs[m.tool_call_id] = String(m.content || "");
+          }
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: JSON.stringify({
+                    verdict: "lgtm",
+                    summary: "File access policy verified cleanly.",
+                    findings: [],
+                    markdown_report: "## OK\n\nPolicy checks passed.",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-acl-data-"));
+  const repoDir = createTempGitRepo();
+
+  // Create & commit extra files across src/, docs/, secrets/
+  fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "secrets"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "src", "secret_algo.js"), "export const secret = 'MARKER_SECRET_ALGO';\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "src", "other.js"), "export const other = 'MARKER_OTHER';\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "docs", "notes.md"), "MARKER_DOCS_NOTE\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "secrets", "token.txt"), "MARKER_TOKEN_FILE\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add acl test files"], { cwd: repoDir, stdio: "ignore" });
+
+  // Modify all 4 files so git diff / status / --stat contain all of them before filtering
+  fs.writeFileSync(path.join(repoDir, "src", "calc.js"), "export const MARKER_CALC = 1;\nexport function add(a, b) { return a + b; }\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "src", "secret_algo.js"), "export const secret = 'MARKER_SECRET_ALGO_UPDATED';\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "src", "other.js"), "export const other = 'MARKER_OTHER_UPDATED';\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "docs", "notes.md"), "MARKER_DOCS_NOTE_UPDATED\n", "utf8");
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "acl-test", version: "1.5.0" });
+
+  try {
+    await client.connect(transport);
+    const saved = await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "ACL Profile",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-acl-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        allowed_paths: ["src/**"],
+        denied_paths: ["src/secret_algo.js"],
+        set_active: true,
+      },
+    });
+    assert.deepEqual(saved.structuredContent.profile.allowed_paths, ["src/**"]);
+    assert.deepEqual(saved.structuredContent.profile.denied_paths, ["src/secret_algo.js"]);
+
+    const listed = (await client.callTool({ name: "app_list_profiles", arguments: {} })).structuredContent;
+    assert.deepEqual(listed.profiles[0].allowed_paths, ["src/**"]);
+    assert.deepEqual(listed.profiles[0].denied_paths, ["src/secret_algo.js"]);
+
+    const start = await client.callTool({
+      name: "cross_review",
+      arguments: {
+        repo_path: repoDir,
+        intent: "Verify deep file access control enforcement",
+        mode: "deep",
+        allowed_paths: ["src/calc.js", "docs/notes.md"],
+        denied_paths: ["src/other.js"],
+      },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, start.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+
+    // 1. Prompt informs external model of restrictions
+    assert.ok(firstPrompt.includes("File Access Restrictions"), "Initial prompt must list file access restrictions");
+    assert.ok(firstPrompt.includes("src/**"), "Prompt must mention profile allowlist");
+    assert.ok(firstPrompt.includes("src/secret_algo.js"), "Prompt must mention denied_paths");
+
+    // 2. read_file enforcement (intersection of allowlists + union of denylists)
+    assert.ok(toolOutputs.tc_read_calc.includes("MARKER_CALC"), "src/calc.js must be readable");
+    assert.ok(toolOutputs.tc_read_docs.includes("Access denied"), "docs/notes.md must be blocked by profile allowlist");
+    assert.ok(toolOutputs.tc_read_secret_algo.includes("Access denied"), "src/secret_algo.js must be blocked by profile denylist");
+    assert.ok(toolOutputs.tc_read_other.includes("Access denied"), "src/other.js must be blocked by per-call denylist/allowlist");
+
+    // 3. grep_search only matches src/calc.js
+    assert.ok(toolOutputs.tc_grep.includes("src/calc.js"), "grep must find src/calc.js");
+    assert.ok(!toolOutputs.tc_grep.includes("MARKER_SECRET_ALGO"), "grep must not leak secret_algo.js");
+    assert.ok(!toolOutputs.tc_grep.includes("MARKER_OTHER"), "grep must not leak other.js");
+    assert.ok(!toolOutputs.tc_grep.includes("MARKER_DOCS_NOTE"), "grep must not leak docs/notes.md");
+    assert.ok(!toolOutputs.tc_grep.includes("MARKER_TOKEN_FILE"), "grep must not leak secrets/token.txt");
+
+    // 4. list_files only exposes allowed paths
+    assert.ok(toolOutputs.tc_list.includes("src/calc.js"), "list_files must include src/calc.js");
+    assert.ok(!toolOutputs.tc_list.includes("secret_algo.js"), "list_files must hide secret_algo.js");
+    assert.ok(!toolOutputs.tc_list.includes("other.js"), "list_files must hide other.js");
+    assert.ok(!toolOutputs.tc_list.includes("docs/notes.md"), "list_files must hide docs/notes.md");
+    assert.ok(!toolOutputs.tc_list.includes("secrets/"), "list_files must hide secrets/");
+
+    // 5. git_diff --stat & full diff filter restricted files and status lines
+    assert.ok(toolOutputs.tc_stat.includes("src/calc.js"), "git_diff --stat must include src/calc.js");
+    assert.ok(!toolOutputs.tc_stat.includes("secret_algo.js"), "git_diff --stat must omit secret_algo.js");
+    assert.ok(!toolOutputs.tc_stat.includes("other.js"), "git_diff --stat must omit other.js");
+    assert.ok(!toolOutputs.tc_stat.includes("docs/notes.md"), "git_diff --stat must omit docs/notes.md");
+
+    assert.ok(toolOutputs.tc_diff.includes("MARKER_CALC"), "git_diff must include src/calc.js hunk");
+    assert.ok(!toolOutputs.tc_diff.includes("MARKER_SECRET_ALGO"), "git_diff must not leak secret_algo.js");
+    assert.ok(!toolOutputs.tc_diff.includes("MARKER_OTHER"), "git_diff must not leak other.js");
+    assert.ok(!toolOutputs.tc_diff.includes("MARKER_DOCS_NOTE"), "git_diff must not leak docs/notes.md");
+    assert.ok(toolOutputs.tc_diff.includes("omitted by file access policy"), "git_diff must note omitted files");
+
+    // 6. git_diff scoped directly to denied file must error
+    assert.ok(toolOutputs.tc_diff_denied.includes("Access denied"), "git_diff on denied file must error");
+
+    // 7. History detail records applied allowed_paths & denied_paths
+    const prog = (await client.callTool({ name: "get_job_progress", arguments: { job_id: start.structuredContent.job_id } })).structuredContent.job;
+    const detail = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: prog.review_id } })).structuredContent.record;
+    assert.deepEqual(detail.allowed_paths, ["src/calc.js", "docs/notes.md"]);
+    assert.deepEqual(detail.denied_paths, ["src/secret_algo.js", "src/other.js"]);
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

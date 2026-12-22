@@ -11,6 +11,8 @@
      - Optional `max_rounds`: round limit (`2..12`) for multi-round discussion (defaults to profile setting, default `6`)
      - Optional `focus`: specific risk areas, metrics, or constraints to prioritize
      - Optional `files`: relative file paths (code files or design/plan docs) to focus on
+     - Optional `allowed_paths`: hard repo-relative allowlist (files, dirs, or globs like `"src/**"`, `"*.ts"`) when the user restricts the external model to only inspect specific paths (intersects with the profile's `allowed_paths`)
+     - Optional `denied_paths`: hard repo-relative denylist (files, dirs, or globs like `"secrets/"`, `"src/proprietary.py"`) when the user forbids the external model from reading/searching/diffing specific paths (unions with the profile's `denied_paths` and overrides allowlists)
      - Optional `git_ref`: commit range or ref if reviewing historical commits
      - Optional `mode`: `"deep"` (default, multi-turn read-only inspection) or `"quick"` (single-turn fast check)
      - Optional `profile`: profile name or ID if the user requests a specific configured model/provider

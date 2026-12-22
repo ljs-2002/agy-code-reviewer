@@ -367,6 +367,8 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
     files: Array.isArray(r.files)
       ? r.files.filter((x): x is string => typeof x === "string")
       : undefined,
+    allowed_paths: sanitizeStringArray(r.allowed_paths),
+    denied_paths: sanitizeStringArray(r.denied_paths),
     mode: r.mode === "quick" ? "quick" : "deep",
     review_type:
       r.review_type === "plan" ||
@@ -451,6 +453,15 @@ function sanitizeOpenQuestions(v: unknown): DiscussionQuestion[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function sanitizeStringArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return out.length > 0 ? out : undefined;
+}
+
 function toNonNegInt(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0
     ? Math.round(v)
@@ -466,6 +477,8 @@ function toSummary(r: ReviewDetailRecord): ReviewSummaryRecord {
     focus: r.focus,
     git_ref: r.git_ref,
     files: r.files,
+    allowed_paths: r.allowed_paths,
+    denied_paths: r.denied_paths,
     mode: r.mode,
     review_type: r.review_type ?? "code",
     profile_id: r.profile_id,
@@ -627,6 +640,12 @@ function formatFullMarkdownReportFile(record: ReviewDetailRecord): string {
   }
   if (record.files && record.files.length > 0) {
     lines.push(`- **Target Files**: ${record.files.map((f) => `\`${f}\``).join(", ")}`);
+  }
+  if (record.allowed_paths && record.allowed_paths.length > 0) {
+    lines.push(`- **Allowed Paths**: ${record.allowed_paths.map((f) => `\`${f}\``).join(", ")}`);
+  }
+  if (record.denied_paths && record.denied_paths.length > 0) {
+    lines.push(`- **Denied Paths**: ${record.denied_paths.map((f) => `\`${f}\``).join(", ")}`);
   }
   lines.push("", "---");
 

@@ -60,6 +60,10 @@ export interface ProfileStored {
   max_duration_ms?: number;
   /** Default round cap for multi-round discuss sessions (2..12, default 6). */
   default_max_rounds?: number;
+  /** Default repo-relative file/glob allowlist enforced on every review using this profile. */
+  allowed_paths?: string[];
+  /** Default repo-relative file/glob denylist enforced on every review using this profile. */
+  denied_paths?: string[];
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -84,6 +88,8 @@ export interface ProfilePublic {
   max_turns: number;
   max_duration_ms: number;
   default_max_rounds: number;
+  allowed_paths: string[];
+  denied_paths: string[];
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -127,6 +133,8 @@ export interface ReviewSummaryRecord {
   focus?: string;
   git_ref?: string;
   files?: string[];
+  allowed_paths?: string[];
+  denied_paths?: string[];
   mode: ReviewMode;
   review_type?: ReviewType;
   profile_id: string;
@@ -219,6 +227,8 @@ export interface JobProgressRecord {
   focus?: string;
   git_ref?: string;
   files?: string[];
+  allowed_paths?: string[];
+  denied_paths?: string[];
   mode: ReviewMode;
   review_type?: ReviewType;
   profile_id: string;

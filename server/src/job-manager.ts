@@ -13,7 +13,7 @@ import {
 } from "./config-store.js";
 import type { HistoryStore } from "./history-store.js";
 import { isAbortError } from "./http-client.js";
-import { RepoSandbox } from "./repo-tools.js";
+import { normalizePathPatterns, RepoSandbox } from "./repo-tools.js";
 import {
   runCrossReview,
   type CrossReviewRequest,
@@ -155,6 +155,26 @@ export class JobManager {
         `Discussion session not found: ${req.session_id}`,
       );
     }
+    const profileAllowed = normalizePathPatterns(req.profile.allowed_paths);
+    const profileDenied = normalizePathPatterns(req.profile.denied_paths);
+    const requestAllowed = normalizePathPatterns(
+      req.allowed_paths ?? existingSession?.allowed_paths,
+    );
+    const requestDenied = normalizePathPatterns(
+      req.denied_paths ?? existingSession?.denied_paths,
+    );
+    const mergedDenied = normalizePathPatterns([
+      ...profileDenied,
+      ...requestDenied,
+    ]);
+    const effectiveAllowed =
+      requestAllowed.length > 0
+        ? requestAllowed
+        : profileAllowed.length > 0
+          ? profileAllowed
+          : undefined;
+    const effectiveDenied =
+      mergedDenied.length > 0 ? mergedDenied : undefined;
     const isSessionMode =
       req.review_type === "discuss" || Boolean(existingSession);
     const effectiveType = isSessionMode
@@ -189,6 +209,8 @@ export class JobManager {
       focus: req.focus,
       git_ref: req.git_ref,
       files: req.files,
+      allowed_paths: effectiveAllowed,
+      denied_paths: effectiveDenied,
       mode: req.mode,
       review_type: effectiveType,
       profile_id: req.profile.id,

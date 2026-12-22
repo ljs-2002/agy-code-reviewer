@@ -144,6 +144,22 @@ export function ReviewDetail({
           }
         />
         {record.git_ref && <Meta icon="commit" label="Git Ref" value={record.git_ref} mono />}
+        {record.allowed_paths && record.allowed_paths.length > 0 && (
+          <Meta
+            icon="shield"
+            label="白名单"
+            value={record.allowed_paths.join(", ")}
+            mono
+          />
+        )}
+        {record.denied_paths && record.denied_paths.length > 0 && (
+          <Meta
+            icon="shield"
+            label="黑名单"
+            value={record.denied_paths.join(", ")}
+            mono
+          />
+        )}
         <Meta icon="clock" label="时间" value={formatDateTime(record.created_at)} />
       </dl>
       </div>

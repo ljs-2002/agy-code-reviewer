@@ -442,6 +442,13 @@ textarea {
 .has-error .input {
   border-color: var(--cr-danger-border);
 }
+.textarea {
+  height: auto;
+  min-height: 76px;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
 .input-wrap {
   position: relative;
   display: flex;

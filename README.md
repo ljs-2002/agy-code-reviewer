@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.4.1-10b981?style=flat-square" alt="Version 1.4.1" />
+    <img src="https://img.shields.io/badge/version-1.5.0-10b981?style=flat-square" alt="Version 1.5.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -42,6 +42,7 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
 - **Deep & Quick Review Modes**:
   - `deep` *(default)*: Multi-turn read-only Mini-Agent inside the MCP server equipped with 4 repo-sandboxed tools (`git_diff`, `read_file`, `grep_search`, `list_files`), parallel tool-call batching, duplicate-call loop guard, and a dedicated final synthesis turn.
   - `quick`: Single-turn fast review over the local diff and target files.
+- **File Access Control (`allowed_paths` / `denied_paths`)**: Enforce hard allowlist/denylist rules (relative files, dirs, or globs like `src/**`, `secrets/`, `*.csv`) in **both** Profile Settings and per-call `cross_review` arguments. Deny overrides allow; per-call allowlists intersect with profile allowlists (least privilege) across `read_file`, `grep_search`, `list_files`, and `git_diff` (including `--stat` and `status --short`).
 - **Flexible Exploration Budgets**: 5 per-profile presets — **Light** (10 turns / 3m), **Standard** (25 turns / 6m), **Deep** (50 turns / 12m), **Unlimited** (unlimited turns / 20m), and **Custom**.
 - **Async Background Execution + Persistent Result Card**: Returns in `< 1s` with live progress polling and instant cancel, wakes AGY automatically on completion via `wait_job.py` (zero polling loops), and pins the final verdict card in chat via `show_review_result`.
 - **Automatic Retry & Stream Reconnect**: Built-in `5s → 10s → 15s` exponential backoff on transient TLS drops, mid-stream SSE disconnects, and HTTP `429 / 5xx` gateway errors — without losing prior exploration turns.
@@ -96,7 +97,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.4.1.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
+1. Download `code-reviewer-v1.5.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -130,6 +131,7 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 | **Follow-Up on Any Review** | `"Continue debating rev_... with the external model — push back on finding #2"` |
 | **Targeted Focus** | `"Run a cross review focusing on concurrency, error paths, and edge cases"` |
 | **Specific Files** | `"Cross-review src/auth/session.ts and src/api/client.ts with the external model"` |
+| **Restricted File Access** | `"Run a deep cross review allowing only src/** and denying secrets/ and *.local.json"` |
 | **Git Commit Range** | `"Run an external cross review on HEAD~2..HEAD"` |
 | **Quick Single-Turn Check** | `"Run a quick cross review on my current diff"` |
 | **Specific Profile** | `"Use the Anthropic profile to run a deep cross review"` |
@@ -156,11 +158,11 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 npm run typecheck   # TypeScript check for server & UI
 npm run dev:ui      # Launch standalone UI preview with built-in mock backend
 npm run build       # Build dist/server.cjs + dist/ui.html and sync to local AGY plugins
-npm test            # Run full async MCP E2E & security regression suite (8 suites)
+npm test            # Run full async MCP E2E & security regression suite (9 suites)
 npm run pack        # Build, sync, and create release/code-reviewer-v<version>.zip
 ```
 
-Tagging a release (`git tag v1.4.1 && git push origin v1.4.1`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
+Tagging a release (`git tag v1.5.0 && git push origin v1.5.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
 
 See [UI_CONTRACT.md](UI_CONTRACT.md) for the MCP tool & UI bridge contract.
 

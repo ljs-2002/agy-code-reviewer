@@ -13,6 +13,259 @@ export const MAX_GREP_BYTES = 20 * 1024;
 export const MAX_GREP_MATCHES = 80;
 export const MAX_GREP_MS = 5_000;
 export const MAX_LIST_ENTRIES = 200;
+const MAX_ACCESS_PATTERNS = 100;
+const MAX_ACCESS_PATTERN_LEN = 260;
+const IS_WIN = process.platform === "win32";
+
+export interface FileAccessPolicyOptions {
+  profileAllowed?: string[];
+  requestAllowed?: string[];
+  denied?: string[];
+}
+
+interface CompiledPattern {
+  raw: string;
+  normalized: string;
+  dirOnly: boolean;
+  isBasenameGlob: boolean;
+  isGlob: boolean;
+  segments: string[];
+  regex: RegExp;
+}
+
+/**
+ * Normalizes user/model-supplied repo-relative file or glob patterns:
+ * - trims, skips blanks and `#` comments
+ * - converts `\` -> `/`, collapses `//`, strips leading `./` and `/`
+ * - rejects `..` traversal segments and Windows drive-letter paths
+ * - deduplicates and caps length/count
+ */
+export function normalizePathPatterns(patterns?: string[]): string[] {
+  if (!Array.isArray(patterns)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const entry of patterns) {
+    if (typeof entry !== "string") continue;
+    let p = entry.trim();
+    if (!p || p.startsWith("#")) continue;
+    if (p.includes("\0")) continue;
+    p = p.replace(/\\/g, "/");
+    if (/^[a-zA-Z]:/.test(p)) continue;
+    const dirOnly = p.endsWith("/");
+    p = p.replace(/\/+/g, "/").replace(/^\/+/, "");
+    while (p.startsWith("./")) {
+      p = p.slice(2);
+    }
+    p = p.replace(/^\/+/, "");
+    if (!p || p === "." || p === "./") continue;
+    const rawSegs = p.split("/").filter((s) => s.length > 0 && s !== ".");
+    if (rawSegs.length === 0) continue;
+    if (rawSegs.some((s) => s === "..")) continue;
+    const canonical = rawSegs.join("/") + (dirOnly ? "/" : "");
+    if (canonical.length > MAX_ACCESS_PATTERN_LEN) continue;
+    const dedupeKey = IS_WIN ? canonical.toLowerCase() : canonical;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(canonical);
+    if (out.length >= MAX_ACCESS_PATTERNS) break;
+  }
+
+  return out;
+}
+
+function globToRegexSource(glob: string): string {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        // Consume any extra consecutive stars
+        while (glob[i + 1] === "*") i++;
+        if (glob[i + 1] === "/") {
+          out += "(?:.*/)?";
+          i++;
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return out;
+}
+
+function compilePattern(rawPattern: string): CompiledPattern {
+  const dirOnly = rawPattern.endsWith("/");
+  const normalized = dirOnly ? rawPattern.slice(0, -1) : rawPattern;
+  const isGlob = normalized.includes("*") || normalized.includes("?");
+  const isBasenameGlob = isGlob && !normalized.includes("/");
+  const segments = normalized.split("/").filter(Boolean);
+  const flags = IS_WIN ? "i" : "";
+
+  let regex: RegExp;
+  if (!isGlob) {
+    const escaped = normalized.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    regex = new RegExp(`^${escaped}(?:$|/)`, flags);
+  } else if (isBasenameGlob) {
+    regex = new RegExp(`^${globToRegexSource(normalized)}$`, flags);
+  } else {
+    regex = new RegExp(`^${globToRegexSource(normalized)}(?:$|/)`, flags);
+  }
+
+  return {
+    raw: rawPattern,
+    normalized,
+    dirOnly,
+    isBasenameGlob,
+    isGlob,
+    segments,
+    regex,
+  };
+}
+
+function normalizeRelForMatch(relPosix: string): string {
+  let p = relPosix.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+/, "");
+  while (p.startsWith("./")) p = p.slice(2);
+  if (p.endsWith("/")) p = p.slice(0, -1);
+  return p === "." ? "" : p;
+}
+
+function patternMatchesPath(pat: CompiledPattern, rel: string, isDir: boolean): boolean {
+  if (!rel) return false;
+  if (pat.isBasenameGlob) {
+    if (isDir) return false;
+    return pat.regex.test(path.posix.basename(rel));
+  }
+  if (pat.dirOnly && !isDir) {
+    // Only match descendants of dirOnly patterns (not a file with the same name as the dir prefix)
+    return pat.regex.test(rel) && rel.includes("/") && (IS_WIN ? rel.toLowerCase() !== pat.normalized.toLowerCase() : rel !== pat.normalized);
+  }
+  return pat.regex.test(rel);
+}
+
+function segmentMatches(patSeg: string, dirSeg: string): boolean {
+  const flags = IS_WIN ? "i" : "";
+  const re = new RegExp(`^${globToRegexSource(patSeg)}$`, flags);
+  return re.test(dirSeg);
+}
+
+function canSegmentsMatchDirPrefix(patSegs: string[], dirSegs: string[], pi = 0, di = 0): boolean {
+  if (di >= dirSegs.length) return true;
+  if (pi >= patSegs.length) return false;
+  const p = patSegs[pi];
+  if (p === "**") {
+    // Either consume zero dir segments or consume one dir segment and keep `**`
+    return (
+      canSegmentsMatchDirPrefix(patSegs, dirSegs, pi + 1, di) ||
+      canSegmentsMatchDirPrefix(patSegs, dirSegs, pi, di + 1)
+    );
+  }
+  if (segmentMatches(p, dirSegs[di])) {
+    return canSegmentsMatchDirPrefix(patSegs, dirSegs, pi + 1, di + 1);
+  }
+  return false;
+}
+
+export class FileAccessPolicy {
+  private readonly profileAllowed: CompiledPattern[];
+  private readonly requestAllowed: CompiledPattern[];
+  private readonly denied: CompiledPattern[];
+
+  constructor(opts: FileAccessPolicyOptions = {}) {
+    this.profileAllowed = normalizePathPatterns(opts.profileAllowed).map(compilePattern);
+    this.requestAllowed = normalizePathPatterns(opts.requestAllowed).map(compilePattern);
+    this.denied = normalizePathPatterns(opts.denied).map(compilePattern);
+  }
+
+  hasRestrictions(): boolean {
+    return (
+      this.profileAllowed.length > 0 ||
+      this.requestAllowed.length > 0 ||
+      this.denied.length > 0
+    );
+  }
+
+  describeRestrictions(): {
+    profileAllowed: string[];
+    requestAllowed: string[];
+    denied: string[];
+  } {
+    return {
+      profileAllowed: this.profileAllowed.map((p) => p.raw),
+      requestAllowed: this.requestAllowed.map((p) => p.raw),
+      denied: this.denied.map((p) => p.raw),
+    };
+  }
+
+  checkFile(
+    relPosix: string,
+  ): { allowed: true } | { allowed: false; reason: "denied" | "not_allowed" } {
+    const rel = normalizeRelForMatch(relPosix);
+    if (!rel) return { allowed: true };
+    if (this.denied.some((p) => patternMatchesPath(p, rel, false))) {
+      return { allowed: false, reason: "denied" };
+    }
+    if (
+      this.profileAllowed.length > 0 &&
+      !this.profileAllowed.some((p) => patternMatchesPath(p, rel, false))
+    ) {
+      return { allowed: false, reason: "not_allowed" };
+    }
+    if (
+      this.requestAllowed.length > 0 &&
+      !this.requestAllowed.some((p) => patternMatchesPath(p, rel, false))
+    ) {
+      return { allowed: false, reason: "not_allowed" };
+    }
+    return { allowed: true };
+  }
+
+  isFileAllowed(relPosix: string): boolean {
+    return this.checkFile(relPosix).allowed;
+  }
+
+  isDirDenied(relPosix: string): boolean {
+    const rel = normalizeRelForMatch(relPosix);
+    if (!rel) return false;
+    return this.denied.some((p) => patternMatchesPath(p, rel, true));
+  }
+
+  private canLayerContainAllowed(layer: CompiledPattern[], relDir: string): boolean {
+    if (layer.length === 0) return true;
+    const dirSegs = relDir.split("/").filter(Boolean);
+    for (const pat of layer) {
+      if (pat.isBasenameGlob) return true;
+      if (pat.segments[0] === "**") return true;
+      if (patternMatchesPath(pat, relDir, true)) return true;
+      if (canSegmentsMatchDirPrefix(pat.segments, dirSegs)) return true;
+    }
+    return false;
+  }
+
+  canDirContainAllowedFiles(relPosix: string): boolean {
+    const rel = normalizeRelForMatch(relPosix);
+    if (!rel) return true;
+    if (
+      this.profileAllowed.length > 0 &&
+      !this.canLayerContainAllowed(this.profileAllowed, rel)
+    ) {
+      return false;
+    }
+    if (
+      this.requestAllowed.length > 0 &&
+      !this.canLayerContainAllowed(this.requestAllowed, rel)
+    ) {
+      return false;
+    }
+    return true;
+  }
+}
 
 function hasGitMetadataSegment(relPath: string): boolean {
   return relPath
@@ -371,8 +624,9 @@ function stripAnsi(s: string): string {
 
 export class RepoSandbox {
   readonly repoRoot: string;
+  readonly accessPolicy: FileAccessPolicy;
 
-  constructor(repoPath: string) {
+  constructor(repoPath: string, accessPolicy?: FileAccessPolicyOptions) {
     if (!repoPath || !repoPath.trim()) {
       throw new Error("repo_path is required.");
     }
@@ -385,6 +639,38 @@ export class RepoSandbox {
       throw new Error(`repo_path is not a directory: ${repoPath}`);
     }
     this.repoRoot = fs.realpathSync(resolved);
+    this.accessPolicy = new FileAccessPolicy(accessPolicy);
+  }
+
+  private assertFileReadable(
+    relReal: string,
+    displayPath: string,
+    relLexical?: string,
+  ): void {
+    if (relLexical) {
+      const lexNorm = normalizeRelForMatch(relLexical);
+      if (lexNorm) {
+        const lexCheck = this.accessPolicy.checkFile(lexNorm);
+        if (!lexCheck.allowed && lexCheck.reason === "denied") {
+          throw new Error(
+            `Access denied by file access policy (matched denied_paths): ${displayPath}`,
+          );
+        }
+        if (this.accessPolicy.isDirDenied(lexNorm)) {
+          throw new Error(
+            `Access denied by file access policy (matched denied_paths): ${displayPath}`,
+          );
+        }
+      }
+    }
+    const check = this.accessPolicy.checkFile(relReal);
+    if (!check.allowed) {
+      throw new Error(
+        check.reason === "denied"
+          ? `Access denied by file access policy (matched denied_paths): ${displayPath}`
+          : `Access denied by file access policy (outside allowed_paths): ${displayPath}`,
+      );
+    }
   }
 
   resolveSafePath(candidate?: string): string {
@@ -546,6 +832,15 @@ export class RepoSandbox {
             `Sensitive secret file diff blocked for safety: ${opts.file_path}`,
           );
         }
+        if (
+          this.accessPolicy.isDirDenied(scoped) ||
+          (!this.accessPolicy.isFileAllowed(scoped) &&
+            !this.accessPolicy.canDirContainAllowedFiles(scoped))
+        ) {
+          throw new Error(
+            `Access denied by file access policy: ${opts.file_path}`,
+          );
+        }
         relScope = scoped;
       }
     }
@@ -561,16 +856,17 @@ export class RepoSandbox {
         opts.signal,
       );
       parts.push(
-        `=== git status --short ===\n${filterSensitiveStatusLines(statusOut).trim() || "(working tree clean)"}`,
+        `=== git status --short ===\n${filterStatusLines(statusOut, this.accessPolicy).trim() || "(working tree clean)"}`,
       );
 
       if (opts.staged) {
         const diffArgs = [...safeDiffBase, "--cached"];
         if (opts.stat_only) diffArgs.push("--stat");
         diffArgs.push("--", pathSpec);
-        const stagedOut = filterSensitiveDiffHunks(
-          await this.runGit(diffArgs, opts.signal),
-        );
+        const rawStaged = await this.runGit(diffArgs, opts.signal);
+        const stagedOut = opts.stat_only
+          ? filterStatOutput(rawStaged, this.accessPolicy)
+          : filterDiffHunks(rawStaged, this.accessPolicy);
         parts.push(
           `=== git diff --cached ===\n${stagedOut.trim() || "(no staged diff)"}`,
         );
@@ -578,9 +874,10 @@ export class RepoSandbox {
         const stagedArgs = [...safeDiffBase, "--cached"];
         if (opts.stat_only) stagedArgs.push("--stat");
         stagedArgs.push("--", pathSpec);
-        const stagedOut = filterSensitiveDiffHunks(
-          await this.runGit(stagedArgs, opts.signal),
-        );
+        const rawStaged = await this.runGit(stagedArgs, opts.signal);
+        const stagedOut = opts.stat_only
+          ? filterStatOutput(rawStaged, this.accessPolicy)
+          : filterDiffHunks(rawStaged, this.accessPolicy);
         if (stagedOut.trim()) {
           parts.push(`=== git diff --cached ===\n${stagedOut.trim()}`);
         }
@@ -588,9 +885,10 @@ export class RepoSandbox {
         const unstagedArgs = [...safeDiffBase];
         if (opts.stat_only) unstagedArgs.push("--stat");
         unstagedArgs.push("--", pathSpec);
-        const unstagedOut = filterSensitiveDiffHunks(
-          await this.runGit(unstagedArgs, opts.signal),
-        );
+        const rawUnstaged = await this.runGit(unstagedArgs, opts.signal);
+        const unstagedOut = opts.stat_only
+          ? filterStatOutput(rawUnstaged, this.accessPolicy)
+          : filterDiffHunks(rawUnstaged, this.accessPolicy);
         parts.push(
           `=== git diff (working tree) ===\n${unstagedOut.trim() || "(no unstaged diff)"}`,
         );
@@ -599,9 +897,10 @@ export class RepoSandbox {
       const diffArgs = [...safeDiffBase, ref];
       if (opts.stat_only) diffArgs.push("--stat");
       diffArgs.push("--", pathSpec);
-      const refOut = filterSensitiveDiffHunks(
-        await this.runGit(diffArgs, opts.signal),
-      );
+      const rawRef = await this.runGit(diffArgs, opts.signal);
+      const refOut = opts.stat_only
+        ? filterStatOutput(rawRef, this.accessPolicy)
+        : filterDiffHunks(rawRef, this.accessPolicy);
       parts.push(
         `=== git diff ${ref} ===\n${refOut.trim() || "(empty diff for ref)"}`,
       );
@@ -623,11 +922,24 @@ export class RepoSandbox {
     if (!opts.file_path || !opts.file_path.trim()) {
       throw new Error("file_path is required.");
     }
+    const cleanedCandidate = opts.file_path.trim();
+    const joinedCandidate = path.isAbsolute(cleanedCandidate)
+      ? path.resolve(cleanedCandidate)
+      : path.resolve(this.repoRoot, cleanedCandidate);
+    const relLexical = path
+      .relative(this.repoRoot, joinedCandidate)
+      .split(path.sep)
+      .join("/");
     const safePath = this.resolveSafePath(opts.file_path);
     const stat = fs.statSync(safePath);
     if (!stat.isFile()) {
       throw new Error(`Target is not a regular file: ${opts.file_path}`);
     }
+    this.assertFileReadable(
+      this.toRelPosix(safePath),
+      opts.file_path,
+      relLexical,
+    );
 
     const ext = path.extname(safePath).toLowerCase();
     const isIpynb = ext === ".ipynb";
@@ -720,6 +1032,19 @@ export class RepoSandbox {
     }
 
     const rootDir = this.resolveSafePath(opts.subpath);
+    const rootStat = fs.statSync(rootDir);
+    const relRoot = this.toRelPosix(rootDir);
+    if (rootStat.isFile()) {
+      this.assertFileReadable(relRoot, opts.subpath ?? relRoot);
+    } else if (
+      relRoot &&
+      (this.accessPolicy.isDirDenied(relRoot) ||
+        !this.accessPolicy.canDirContainAllowedFiles(relRoot))
+    ) {
+      throw new Error(
+        `Access denied by file access policy: ${opts.subpath}`,
+      );
+    }
     const flags = opts.case_sensitive ? "g" : "gi";
     let regex: RegExp;
     try {
@@ -754,7 +1079,14 @@ export class RepoSandbox {
 
       if (stat.isFile()) {
         const ext = path.extname(current).toLowerCase();
-        if (BINARY_EXTENSIONS.has(ext) || isSensitiveSecretFile(current)) return;
+        const rel = this.toRelPosix(current);
+        if (
+          BINARY_EXTENSIONS.has(ext) ||
+          isSensitiveSecretFile(current) ||
+          !this.accessPolicy.isFileAllowed(rel)
+        ) {
+          return;
+        }
         if (globRegex && !globRegex.test(path.basename(current))) return;
         const isIpynb = ext === ".ipynb";
         const sizeCap = isIpynb ? 15 * 1024 * 1024 : 512 * 1024;
@@ -772,7 +1104,6 @@ export class RepoSandbox {
             if (buf[i] === 0) return;
           }
         }
-        const rel = this.toRelPosix(current);
         const content = isIpynb
           ? sanitizeIpynbContent(buf.toString("utf8"))
           : buf.toString("utf8");
@@ -802,7 +1133,17 @@ export class RepoSandbox {
         for (const entry of entries) {
           if (IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
           if (entry.isSymbolicLink()) continue;
-          walk(path.join(current, entry.name));
+          const childPath = path.join(current, entry.name);
+          if (entry.isDirectory()) {
+            const relChild = this.toRelPosix(childPath);
+            if (
+              this.accessPolicy.isDirDenied(relChild) ||
+              !this.accessPolicy.canDirContainAllowedFiles(relChild)
+            ) {
+              continue;
+            }
+          }
+          walk(childPath);
           if (
             timedOut ||
             matches.length >= MAX_GREP_MATCHES ||
@@ -837,8 +1178,19 @@ export class RepoSandbox {
   listFiles(opts: { subpath?: string; max_depth?: number }): string {
     const startDir = this.resolveSafePath(opts.subpath);
     const stat = fs.statSync(startDir);
+    const relStart = this.toRelPosix(startDir);
     if (!stat.isDirectory()) {
-      return this.toRelPosix(startDir);
+      this.assertFileReadable(relStart, opts.subpath ?? relStart);
+      return relStart;
+    }
+    if (
+      relStart &&
+      (this.accessPolicy.isDirDenied(relStart) ||
+        !this.accessPolicy.canDirContainAllowedFiles(relStart))
+    ) {
+      throw new Error(
+        `Access denied by file access policy: ${opts.subpath}`,
+      );
     }
 
     const maxDepth = Math.max(1, Math.min(4, Math.floor(opts.max_depth ?? 2)));
@@ -859,11 +1211,23 @@ export class RepoSandbox {
         const full = path.join(dir, entry.name);
         const rel = this.toRelPosix(full);
         if (entry.isDirectory()) {
+          if (
+            this.accessPolicy.isDirDenied(rel) ||
+            !this.accessPolicy.canDirContainAllowedFiles(rel)
+          ) {
+            continue;
+          }
           results.push(`${rel}/`);
           if (depth < maxDepth) {
             walk(full, depth + 1);
           }
         } else {
+          if (
+            isSensitiveSecretFile(rel) ||
+            !this.accessPolicy.isFileAllowed(rel)
+          ) {
+            continue;
+          }
           results.push(rel);
         }
         if (results.length >= MAX_LIST_ENTRIES) return;
@@ -873,7 +1237,9 @@ export class RepoSandbox {
     walk(startDir, 1);
 
     if (results.length === 0) {
-      return "(directory is empty)";
+      return this.accessPolicy.hasRestrictions()
+        ? "(no accessible files match the current file access policy)"
+        : "(directory is empty)";
     }
     const suffix =
       results.length >= MAX_LIST_ENTRIES
@@ -939,10 +1305,11 @@ export class RepoSandbox {
   }
 }
 
-function filterSensitiveDiffHunks(diffText: string): string {
+function filterDiffHunks(diffText: string, policy: FileAccessPolicy): string {
   if (!diffText || !diffText.includes("diff --git ")) return diffText;
   const sections = diffText.split(/(?=^diff --git )/m);
-  return sections
+  let omittedCount = 0;
+  const kept = sections
     .map((sec) => {
       if (!sec.startsWith("diff --git ")) return sec;
       const firstLine = sec.split(/\r?\n/, 1)[0];
@@ -961,14 +1328,74 @@ function filterSensitiveDiffHunks(diffText: string): string {
       if (headerPaths.some((p) => isSensitiveSecretFile(p))) {
         return `${firstLine}\n[sensitive file diff omitted for safety]\n`;
       }
+      if (headerPaths.some((p) => !policy.isFileAllowed(p))) {
+        omittedCount++;
+        return "";
+      }
       return sec;
     })
     .join("");
+  if (omittedCount > 0) {
+    return `${kept.trimEnd()}${kept.trim() ? "\n" : ""}(... ${omittedCount} file diff(s) omitted by file access policy)\n`;
+  }
+  return kept;
 }
 
-function filterSensitiveStatusLines(statusText: string): string {
+function parseStatLinePaths(rawPath: string): string[] {
+  const cleaned = rawPath.trim().replace(/^"|"$/g, "");
+  // Handle git brace rename notation: dir/{old => new}/file.ts
+  const braceMatch = /^(.*)\{([^}]*)\s*=>\s*([^}]*)\}(.*)$/.exec(cleaned);
+  if (braceMatch) {
+    const [, prefix, fromPart, toPart, suffix] = braceMatch;
+    const fromPath = `${prefix}${fromPart}${suffix}`.replace(/\/+/g, "/").replace(/^\/+/, "");
+    const toPath = `${prefix}${toPart}${suffix}`.replace(/\/+/g, "/").replace(/^\/+/, "");
+    return [fromPath, toPath].filter(Boolean);
+  }
+  // Handle plain rename notation: old.ts => new.ts
+  if (cleaned.includes(" => ")) {
+    return cleaned
+      .split(" => ")
+      .map((p) => p.trim().replace(/^"|"$/g, ""))
+      .filter(Boolean);
+  }
+  return cleaned ? [cleaned] : [];
+}
+
+function filterStatOutput(statText: string, policy: FileAccessPolicy): string {
+  if (!statText.trim()) return statText;
+  const lines = statText.split(/\r?\n/);
+  const out: string[] = [];
+  let omittedCount = 0;
+
+  for (const line of lines) {
+    // Match ` path/to/file.ts | 12 +++---` or ` path/to/file.bin | Bin 0 -> 12 bytes`
+    const m = /^\s*(.+?)\s+\|\s+(?:\d+|Bin\b)/.exec(line);
+    if (m) {
+      const paths = parseStatLinePaths(m[1]);
+      if (paths.some((p) => isSensitiveSecretFile(p) || !policy.isFileAllowed(p))) {
+        omittedCount++;
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    // Replace trailing git stat summary line if any restricted files were omitted
+    if (omittedCount > 0 && /^\s*\d+\s+files?\s+changed\b/.test(line)) {
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (omittedCount > 0) {
+    out.push(`(... ${omittedCount} restricted file(s) omitted by access policy)`);
+  }
+  return out.join("\n");
+}
+
+function filterStatusLines(statusText: string, policy: FileAccessPolicy): string {
   if (!statusText) return statusText;
-  return statusText
+  let omittedCount = 0;
+  const kept = statusText
     .split(/\r?\n/)
     .map((line) => {
       const filePart = line.slice(3).trim();
@@ -977,9 +1404,17 @@ function filterSensitiveStatusLines(statusText: string): string {
       if (paths.some((p) => isSensitiveSecretFile(p))) {
         return `${line.slice(0, 3)}[sensitive file omitted]`;
       }
+      if (paths.some((p) => !policy.isFileAllowed(p))) {
+        omittedCount++;
+        return null;
+      }
       return line;
     })
-    .join("\n");
+    .filter((x): x is string => x !== null);
+  if (omittedCount > 0) {
+    kept.push(`(... ${omittedCount} file(s) omitted by file access policy)`);
+  }
+  return kept.join("\n");
 }
 
 function validateGitRef(ref: string): void {
