@@ -34,6 +34,7 @@ function pub(p: ProfileStored): ProfilePublic {
     default_max_rounds: p.default_max_rounds ?? 6,
     allowed_paths: p.allowed_paths ?? [],
     denied_paths: p.denied_paths ?? [],
+    failover_enabled: p.failover_enabled !== false,
   };
 }
 
@@ -365,6 +366,7 @@ const HISTORY: ReviewDetailRecord[] = [
 export function createMockBackend(): ToolCaller {
   let profiles = PROFILES.map((p) => ({ ...p }));
   let activeId: string | null = profiles[0].id;
+  let autoFailover = true;
   let history = HISTORY.map((h) => ({ ...h }));
   let pollCount = 0;
 
@@ -465,11 +467,16 @@ export function createMockBackend(): ToolCaller {
     }),
     app_get_state: () => ({
       active_profile_id: activeId,
+      auto_failover: autoFailover,
       profiles: profiles.map(pub),
       recent_history: history.slice(0, 1).map(summary),
       total_history_count: history.length,
     }),
-    app_list_profiles: () => ({ active_profile_id: activeId, profiles: profiles.map(pub) }),
+    app_list_profiles: () => ({
+      active_profile_id: activeId,
+      auto_failover: autoFailover,
+      profiles: profiles.map(pub),
+    }),
     app_save_profile: (a) => {
       const ts = new Date().toISOString();
       const idx = profiles.findIndex((p) => p.id === a.id);
@@ -506,6 +513,24 @@ export function createMockBackend(): ToolCaller {
     app_set_active_profile: (a) => {
       activeId = a.id;
       return { ok: true, active_profile_id: activeId };
+    },
+    app_set_failover_settings: (a) => {
+      autoFailover = Boolean(a.auto_failover);
+      return { ok: true, auto_failover: autoFailover };
+    },
+    app_reorder_profiles: (a) => {
+      const ids: string[] = Array.isArray(a.profile_ids) ? a.profile_ids : [];
+      const byId = new Map(profiles.map((p) => [p.id, p]));
+      const next: ProfileStored[] = [];
+      for (const id of ids) {
+        const found = byId.get(id);
+        if (found && !next.includes(found)) next.push(found);
+      }
+      for (const p of profiles) {
+        if (!next.includes(p)) next.push(p);
+      }
+      profiles = next;
+      return { ok: true, profiles: profiles.map(pub), active_profile_id: activeId };
     },
     app_fetch_models: (a) => {
       if (String(a.base_url).includes("fail")) {

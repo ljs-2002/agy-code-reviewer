@@ -222,6 +222,7 @@ export function toPublicProfile(p: ProfileStored): ProfilePublic {
     ),
     allowed_paths: normalizePathPatterns(p.allowed_paths),
     denied_paths: normalizePathPatterns(p.denied_paths),
+    failover_enabled: p.failover_enabled !== false,
     custom_headers: maskCustomHeaders(p.custom_headers),
     created_at: p.created_at,
     updated_at: p.updated_at,
@@ -248,6 +249,7 @@ export interface SaveProfileInput {
   default_max_rounds?: number;
   allowed_paths?: string[];
   denied_paths?: string[];
+  failover_enabled?: boolean;
   custom_headers?: Record<string, string>;
   set_active?: boolean;
 }
@@ -275,11 +277,21 @@ export class ConfigStore {
 
   private loadRaw(): ConfigFileData {
     if (!fs.existsSync(this.configPath)) {
-      return { version: 1, active_profile_id: null, profiles: [] };
+      return {
+        version: 1,
+        active_profile_id: null,
+        auto_failover: true,
+        profiles: [],
+      };
     }
     const raw = fs.readFileSync(this.configPath, "utf8");
     if (!raw.trim()) {
-      return { version: 1, active_profile_id: null, profiles: [] };
+      return {
+        version: 1,
+        active_profile_id: null,
+        auto_failover: true,
+        profiles: [],
+      };
     }
     const parsed = JSON.parse(raw) as Partial<ConfigFileData>;
     const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
@@ -287,10 +299,13 @@ export class ConfigStore {
       typeof parsed.active_profile_id === "string" &&
       profiles.some((p) => p.id === parsed.active_profile_id)
         ? parsed.active_profile_id
-        : profiles[0]?.id ?? null;
+        : (profiles.find((p) => p.failover_enabled !== false)?.id ??
+          profiles[0]?.id ??
+          null);
     return {
       version: 1,
       active_profile_id: activeId,
+      auto_failover: parsed.auto_failover !== false,
       profiles,
     };
   }
@@ -315,13 +330,69 @@ export class ConfigStore {
 
   listPublic(): {
     active_profile_id: string | null;
+    auto_failover: boolean;
     profiles: ProfilePublic[];
   } {
     const data = this.loadRaw();
     return {
       active_profile_id: data.active_profile_id,
+      auto_failover: data.auto_failover !== false,
       profiles: data.profiles.map(toPublicProfile),
     };
+  }
+
+  getAutoFailover(): boolean {
+    return this.loadRaw().auto_failover !== false;
+  }
+
+  setAutoFailover(enabled: boolean): { auto_failover: boolean } {
+    const data = this.loadRaw();
+    data.auto_failover = Boolean(enabled);
+    this.saveRaw(data);
+    return { auto_failover: data.auto_failover };
+  }
+
+  reorderProfiles(profileIds: string[]): {
+    profiles: ProfilePublic[];
+    active_profile_id: string | null;
+  } {
+    const data = this.loadRaw();
+    const byId = new Map(data.profiles.map((p) => [p.id, p]));
+    const reordered: ProfileStored[] = [];
+    const seen = new Set<string>();
+    for (const rawId of profileIds) {
+      const id = String(rawId || "").trim();
+      if (!id || seen.has(id)) continue;
+      const found = byId.get(id);
+      if (found) {
+        reordered.push(found);
+        seen.add(id);
+      }
+    }
+    for (const p of data.profiles) {
+      if (!seen.has(p.id)) {
+        reordered.push(p);
+        seen.add(p.id);
+      }
+    }
+    data.profiles = reordered;
+    this.saveRaw(data);
+    return {
+      profiles: data.profiles.map(toPublicProfile),
+      active_profile_id: data.active_profile_id,
+    };
+  }
+
+  getFailoverCandidates(primaryId: string): ProfileStored[] {
+    const data = this.loadRaw();
+    if (data.auto_failover === false) return [];
+    return data.profiles.filter(
+      (p) =>
+        p.id !== primaryId &&
+        p.failover_enabled !== false &&
+        Boolean(p.base_url && p.base_url.trim()) &&
+        Boolean(p.model && p.model.trim()),
+    );
   }
 
   getStoredById(id: string): ProfileStored | undefined {
@@ -490,6 +561,10 @@ export class ConfigStore {
         ),
         allowed_paths: nextAllowedPaths.length > 0 ? nextAllowedPaths : undefined,
         denied_paths: nextDeniedPaths.length > 0 ? nextDeniedPaths : undefined,
+        failover_enabled:
+          input.failover_enabled !== undefined
+            ? Boolean(input.failover_enabled)
+            : (existing.failover_enabled ?? true),
         custom_headers: sanitizedHeaders,
         updated_at: now,
       };
@@ -530,6 +605,10 @@ export class ConfigStore {
         ),
         allowed_paths: nextAllowedPaths.length > 0 ? nextAllowedPaths : undefined,
         denied_paths: nextDeniedPaths.length > 0 ? nextDeniedPaths : undefined,
+        failover_enabled:
+          input.failover_enabled !== undefined
+            ? Boolean(input.failover_enabled)
+            : true,
         custom_headers: sanitizedHeaders,
         created_at: now,
         updated_at: now,
@@ -558,7 +637,10 @@ export class ConfigStore {
     data.profiles = data.profiles.filter((p) => p.id !== id);
     const deleted = data.profiles.length < before;
     if (data.active_profile_id === id) {
-      data.active_profile_id = data.profiles[0]?.id ?? null;
+      data.active_profile_id =
+        data.profiles.find((p) => p.failover_enabled !== false)?.id ??
+        data.profiles[0]?.id ??
+        null;
     }
     if (deleted) {
       this.saveRaw(data);

@@ -951,6 +951,66 @@ textarea {
   gap: 6px;
   color: var(--cr-text-3);
 }
+.pitem.is-disabled {
+  opacity: 0.62;
+}
+.pitem-order {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s var(--ease);
+}
+.pitem:hover .pitem-order,
+.pitem:focus-within .pitem-order {
+  opacity: 1;
+}
+.pitem-order-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--cr-text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.pitem-order-btn:hover:not(:disabled) {
+  background: var(--cr-hover);
+  color: var(--cr-text);
+}
+.pitem-order-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.plist-failover {
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--cr-border);
+  border-radius: var(--r-md);
+  background: var(--cr-bg-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.plist-failover-text {
+  min-width: 0;
+}
+.plist-failover-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cr-text);
+}
+.plist-failover-hint {
+  font-size: 11px;
+  color: var(--cr-text-3);
+  line-height: 1.35;
+  margin-top: 1px;
+}
 .warn-dot {
   color: var(--cr-warning);
   display: inline-flex;

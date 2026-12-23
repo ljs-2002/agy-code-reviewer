@@ -160,6 +160,15 @@ export function ReviewDetail({
             mono
           />
         )}
+        {record.failover_events && record.failover_events.length > 0 && (
+          <Meta
+            icon="refresh"
+            label="故障切换"
+            value={record.failover_events
+              .map((ev) => `${ev.from_profile_name} → ${ev.to_profile_name} (${ev.reason})`)
+              .join("；")}
+          />
+        )}
         <Meta icon="clock" label="时间" value={formatDateTime(record.created_at)} />
       </dl>
       </div>

@@ -39,6 +39,18 @@ export type ReviewVerdict = "lgtm" | "approve_with_notes" | "changes_requested";
 
 export type FindingSeverity = "blocking" | "risk" | "suggestion";
 
+export interface FailoverEvent {
+  from_profile_id: string;
+  from_profile_name: string;
+  from_model: string;
+  to_profile_id: string;
+  to_profile_name: string;
+  to_model: string;
+  reason: string;
+  turn: number;
+  switched_at: string;
+}
+
 export interface ProfileStored {
   id: string;
   name: string;
@@ -64,6 +76,8 @@ export interface ProfileStored {
   allowed_paths?: string[];
   /** Default repo-relative file/glob denylist enforced on every review using this profile. */
   denied_paths?: string[];
+  /** Whether this profile may be chosen automatically as a backup source during failover (default true). */
+  failover_enabled?: boolean;
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -90,6 +104,7 @@ export interface ProfilePublic {
   default_max_rounds: number;
   allowed_paths: string[];
   denied_paths: string[];
+  failover_enabled: boolean;
   custom_headers?: Record<string, string>;
   created_at: string;
   updated_at: string;
@@ -98,6 +113,8 @@ export interface ProfilePublic {
 export interface ConfigFileData {
   version: 1;
   active_profile_id: string | null;
+  /** Auto-route to backup profiles after 2 consecutive failures on a source (default true). */
+  auto_failover?: boolean;
   profiles: ProfileStored[];
 }
 
@@ -135,6 +152,7 @@ export interface ReviewSummaryRecord {
   files?: string[];
   allowed_paths?: string[];
   denied_paths?: string[];
+  failover_events?: FailoverEvent[];
   mode: ReviewMode;
   review_type?: ReviewType;
   profile_id: string;
@@ -229,6 +247,7 @@ export interface JobProgressRecord {
   files?: string[];
   allowed_paths?: string[];
   denied_paths?: string[];
+  failover_events?: FailoverEvent[];
   mode: ReviewMode;
   review_type?: ReviewType;
   profile_id: string;

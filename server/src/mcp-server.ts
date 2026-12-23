@@ -82,7 +82,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
   const server = new McpServer(
     {
       name: "code-reviewer",
-      version: "1.5.1",
+      version: "1.6.0",
     },
     {
       capabilities: {
@@ -292,6 +292,10 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
       }
 
       try {
+        const isPinnedProfile = Boolean(args.profile && args.profile.trim());
+        const fallbackProfiles = isPinnedProfile
+          ? []
+          : configStore.getFailoverCandidates(profile.id);
         const job = jobManager.startJob({
           repo_path: args.repo_path,
           intent: args.intent,
@@ -305,6 +309,16 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
           session_id: args.session_id,
           max_rounds: args.max_rounds,
           profile,
+          fallback_profiles: fallbackProfiles,
+          onProfileSwitched: isPinnedProfile
+            ? undefined
+            : (newProfile) => {
+                try {
+                  configStore.setActiveProfile(newProfile.id);
+                } catch {
+                  // ignore if profile was concurrently deleted
+                }
+              },
         });
 
         const scriptArg = waitScriptPath.replace(/\\/g, "/");
@@ -402,6 +416,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             consensus_status: rec.consensus_status,
             open_questions: rec.open_questions,
             report_path: rec.report_path,
+            failover_events: rec.failover_events,
             job_id: args.job_id,
             verdict: rec.verdict,
             summary: rec.summary,
@@ -444,6 +459,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
             consensus_status: job.consensus_status,
             open_questions: job.open_questions,
             report_path: job.report_path,
+            failover_events: job.failover_events,
             verdict: job.verdict,
             summary: job.summary,
             blocking_count: job.blocking_count ?? 0,
@@ -551,10 +567,12 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const { active_profile_id, profiles } = configStore.listPublic();
+      const { active_profile_id, auto_failover, profiles } =
+        configStore.listPublic();
       const history = historyStore.list({ limit: args.history_limit ?? 30 });
       return appJsonResult({
         active_profile_id,
+        auto_failover,
         profiles,
         recent_history: history.items,
         total_history_count: history.total,
@@ -608,6 +626,7 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
         default_max_rounds: z.number().int().min(2).max(12).optional(),
         allowed_paths: z.array(z.string().min(1).max(260)).max(100).optional(),
         denied_paths: z.array(z.string().min(1).max(260)).max(100).optional(),
+        failover_enabled: z.boolean().optional(),
         custom_headers: z.record(z.string(), z.string()).optional(),
         set_active: z.boolean().optional(),
       },
@@ -659,6 +678,48 @@ export function createCodeReviewerServer(options: CreateServerOptions): {
     async (args) => {
       try {
         const res = configStore.setActiveProfile(args.id);
+        return appJsonResult({ ok: true, ...res });
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_set_failover_settings",
+    {
+      title: "Set Auto-Failover Settings",
+      description:
+        "App-only: Enable or disable automatic routing to backup profiles after 2 consecutive failures on a source.",
+      inputSchema: {
+        auto_failover: z.boolean(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = configStore.setAutoFailover(args.auto_failover);
+        return appJsonResult({ ok: true, ...res });
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_reorder_profiles",
+    {
+      title: "Reorder Profiles",
+      description:
+        "App-only: Reorder saved API profiles to set automatic failover priority.",
+      inputSchema: {
+        profile_ids: z.array(z.string().min(1)).max(100),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = configStore.reorderProfiles(args.profile_ids);
         return appJsonResult({ ok: true, ...res });
       } catch (err) {
         return appErrorResult(err);

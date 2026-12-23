@@ -1,7 +1,9 @@
 import type {
+  ApiProtocol,
   ConsensusStatus,
   DiscussionQuestion,
   DiscussionRoundRecord,
+  FailoverEvent,
   FindingSeverity,
   JobTraceSummary,
   ProfileStored,
@@ -19,9 +21,10 @@ import {
 } from "./config-store.js";
 import type { HistoryStore } from "./history-store.js";
 import { isAbortError, RequestAbortedError } from "./http-client.js";
-import { callProviderTurn } from "./providers/index.js";
+import { callProviderTurnWithFailover } from "./providers/index.js";
 import type {
   ProviderConversationMessage,
+  ProviderToolDefinition,
   ProviderToolResult,
 } from "./providers/types.js";
 import {
@@ -43,6 +46,8 @@ export interface CrossReviewRequest {
   session_id?: string;
   max_rounds?: number;
   profile: ProfileStored;
+  fallback_profiles?: ProfileStored[];
+  onProfileSwitched?: (newProfile: ProfileStored, event: FailoverEvent) => void;
 }
 
 export interface ReviewProgressUpdate {
@@ -50,6 +55,11 @@ export interface ReviewProgressUpdate {
   max_steps?: number;
   current_action?: string;
   trace_entry?: JobTraceSummary;
+  profile_id?: string;
+  profile_name?: string;
+  protocol?: ApiProtocol;
+  model?: string;
+  failover_event?: FailoverEvent;
 }
 
 export interface RunCrossReviewOptions {
@@ -327,6 +337,85 @@ export async function runCrossReview(
   let finalRawText = "";
   let finalStopReason: string | undefined;
   let turns = 0;
+  let activeProfile = req.profile;
+  const exhaustedProfileIds = new Set<string>();
+  const failoverEvents: FailoverEvent[] = [];
+
+  const invokeTurn = async (params: {
+    step: number;
+    maxSteps: number;
+    messages: ProviderConversationMessage[];
+    tools?: ProviderToolDefinition[];
+    signal: AbortSignal;
+    retryPrefix?: string;
+    retryingLabel?: string;
+  }) => {
+    const result = await callProviderTurnWithFailover({
+      profile: activeProfile,
+      fallbackProfiles: req.fallback_profiles,
+      exhaustedProfileIds,
+      systemPrompt,
+      messages: params.messages,
+      tools: params.tools,
+      signal: params.signal,
+      onRetry: (info) => {
+        const prefix = params.retryPrefix ?? "";
+        const retryingText = params.retryingLabel
+          ? `${params.retryingLabel}（第 ${info.attempt}/${info.maxRetries} 次重连 ${info.profile.model}）…`
+          : `正在第 ${info.attempt}/${info.maxRetries} 次重连 ${info.profile.model}…`;
+        emit({
+          step: params.step,
+          max_steps: params.maxSteps,
+          current_action:
+            info.phase === "waiting"
+              ? `${prefix}${info.reason}，${Math.round(info.delayMs / 1000)}s 后第 ${info.attempt}/${info.maxRetries} 次重连 ${info.profile.name}…`
+              : retryingText,
+        });
+      },
+      onFailoverAttempt: ({ from, to, reason }) => {
+        emit({
+          step: params.step,
+          max_steps: params.maxSteps,
+          profile_name: to.name,
+          model: to.model,
+          current_action: `源「${from.name}」连续失败 2 次（${reason}），正在切换至备用源「${to.name}」(${to.model})…`,
+        });
+      },
+    });
+    if (result.switchedFrom) {
+      const from = result.switchedFrom.profile;
+      const to = result.profile;
+      activeProfile = to;
+      const ev: FailoverEvent = {
+        from_profile_id: from.id,
+        from_profile_name: from.name,
+        from_model: from.model,
+        to_profile_id: to.id,
+        to_profile_name: to.name,
+        to_model: to.model,
+        reason: result.switchedFrom.reason,
+        turn: params.step,
+        switched_at: new Date().toISOString(),
+      };
+      failoverEvents.push(ev);
+      try {
+        req.onProfileSwitched?.(to, ev);
+      } catch {
+        // never abort a successful failover turn because persistence callback failed
+      }
+      emit({
+        step: params.step,
+        max_steps: params.maxSteps,
+        profile_id: to.id,
+        profile_name: to.name,
+        protocol: to.protocol,
+        model: to.model,
+        failover_event: ev,
+        current_action: `已切换至「${to.name}」(${to.model}) 并设为默认源，继续审查…`,
+      });
+    }
+    return result.response;
+  };
 
   if (req.mode === "quick") {
     turns = 1;
@@ -357,21 +446,11 @@ export async function runCrossReview(
             ? `第 ${currentRound}/${maxRounds} 轮讨论：正在调用 ${req.profile.model}…`
             : `正在调用 ${req.profile.model} 进行快速审查…`,
       });
-      const resp = await callProviderTurn({
-        profile: req.profile,
-        systemPrompt,
+      const resp = await invokeTurn({
+        step: 1,
+        maxSteps: 1,
         messages: [...priorMessages, { role: "user", text: contextBundle }],
         signal: quickController.signal,
-        onRetry: (info) => {
-          emit({
-            step: 1,
-            max_steps: 1,
-            current_action:
-              info.phase === "waiting"
-                ? `${info.reason}，${Math.round(info.delayMs / 1000)}s 后第 ${info.attempt}/${info.maxRetries} 次重连…`
-                : `正在第 ${info.attempt}/${info.maxRetries} 次重连 ${req.profile.model}…`,
-          });
-        },
       });
       checkAborted();
       accumulateUsage(resp.usage);
@@ -496,22 +575,13 @@ export async function runCrossReview(
 
         let resp;
         try {
-          resp = await callProviderTurn({
-            profile: req.profile,
-            systemPrompt,
+          resp = await invokeTurn({
+            step: turn,
+            maxSteps: reportedMaxSteps,
             messages,
             tools: REPO_TOOL_DEFINITIONS,
             signal: explorationController.signal,
-            onRetry: (info) => {
-              emit({
-                step: turn,
-                max_steps: reportedMaxSteps,
-                current_action:
-                  info.phase === "waiting"
-                    ? `${info.reason}，${Math.round(info.delayMs / 1000)}s 后第 ${info.attempt}/${info.maxRetries} 次重连…`
-                    : `正在第 ${turn} 轮深度推理（第 ${info.attempt}/${info.maxRetries} 次重连）…`,
-              });
-            },
+            retryingLabel: `正在第 ${turn} 轮深度推理`,
           });
         } catch (err) {
           if (deadlineFired && !signal?.aborted && isAbortError(err)) {
@@ -691,22 +761,14 @@ export async function runCrossReview(
       const synthTimeoutMs = Math.min(remainingMs, synthesisReserveMs);
       const synthTimer = setTimeout(() => synthController.abort(), synthTimeoutMs);
       try {
-        const finalResp = await callProviderTurn({
-          profile: req.profile,
-          systemPrompt,
+        const finalResp = await invokeTurn({
+          step: turns,
+          maxSteps: reportedMaxSteps,
           messages,
           tools: undefined,
           signal: synthController.signal,
-          onRetry: (info) => {
-            emit({
-              step: turns,
-              max_steps: reportedMaxSteps,
-              current_action:
-                info.phase === "waiting"
-                  ? `汇总阶段${info.reason}，${Math.round(info.delayMs / 1000)}s 后第 ${info.attempt}/${info.maxRetries} 次重连…`
-                  : `正在汇总最终审查结论（第 ${info.attempt}/${info.maxRetries} 次重连）…`,
-            });
-          },
+          retryPrefix: "汇总阶段",
+          retryingLabel: "正在汇总最终审查结论",
         });
         checkAborted();
         accumulateUsage(finalResp.usage);
@@ -763,8 +825,8 @@ export async function runCrossReview(
     const thisRound: DiscussionRoundRecord = {
       round: currentRound,
       created_at: nowIso,
-      profile_name: req.profile.name,
-      model: req.profile.model,
+      profile_name: activeProfile.name,
+      model: activeProfile.model,
       user_message: req.intent,
       assistant_summary: parsed.summary,
       assistant_markdown: parsed.markdownReport,
@@ -793,12 +855,13 @@ export async function runCrossReview(
     files: req.files ?? existingSession?.files,
     allowed_paths: effectiveAllowedForRecord,
     denied_paths: effectiveDeniedForRecord,
+    failover_events: failoverEvents.length > 0 ? failoverEvents : undefined,
     mode: req.mode,
     review_type: reviewType,
-    profile_id: req.profile.id,
-    profile_name: req.profile.name,
-    protocol: req.profile.protocol,
-    model: req.profile.model,
+    profile_id: activeProfile.id,
+    profile_name: activeProfile.name,
+    protocol: activeProfile.protocol,
+    model: activeProfile.model,
     verdict: parsed.verdict,
     summary: parsed.summary,
     blocking_count: blockingCount,
@@ -833,8 +896,8 @@ export async function runCrossReview(
     verdict: parsed.verdict,
     summary: parsed.summary,
     findings: parsed.findings,
-    profileName: req.profile.name,
-    model: req.profile.model,
+    profileName: activeProfile.name,
+    model: activeProfile.model,
     mode: req.mode,
     reviewType,
     turns,
@@ -845,6 +908,7 @@ export async function runCrossReview(
     maxRounds,
     consensusStatus: finalConsensus,
     openQuestions: finalOpenQuestions,
+    failoverEvents: failoverEvents.length > 0 ? failoverEvents : undefined,
   });
 
   historyStore.save(record);
@@ -2105,6 +2169,7 @@ export function formatCompactReviewText(params: {
   maxRounds?: number;
   consensusStatus?: ConsensusStatus;
   openQuestions?: DiscussionQuestion[];
+  failoverEvents?: FailoverEvent[];
 }): string {
   const reviewType: ReviewType = params.reviewType ?? "code";
   const blocking = params.findings.filter((f) => f.severity === "blocking");
@@ -2112,6 +2177,13 @@ export function formatCompactReviewText(params: {
   const suggestions = params.findings.filter(
     (f) => f.severity === "suggestion",
   );
+  const failoverLine =
+    params.failoverEvents && params.failoverEvents.length > 0
+      ? (() => {
+          const ev = params.failoverEvents[params.failoverEvents.length - 1];
+          return `Failover: switched from ${ev.from_profile_name} to ${ev.to_profile_name} (${ev.reason}; set as default)`;
+        })()
+      : null;
 
   // Ultra-compact per-round delta for multi-round discussion sessions (~1500 chars/round to protect main-chat context!)
   if (params.sessionId && params.round && params.maxRounds) {
@@ -2121,6 +2193,7 @@ export function formatCompactReviewText(params: {
       `Session: ${params.sessionId} | Round ${params.round}/${params.maxRounds} (${remaining} rounds remaining) | Status: ${status}`,
       `Profile: ${params.profileName} (${params.model}) | ${params.mode} | type=discuss | ${params.turns} turns | ${(params.durationMs / 1000).toFixed(1)}s`,
     ];
+    if (failoverLine) headerLines.push(failoverLine);
     if (params.reportPath) {
       headerLines.push(
         `Full Transcript: ${params.reportPath.replace(/\\/g, "/")} (on-demand only)`,
@@ -2181,6 +2254,7 @@ export function formatCompactReviewText(params: {
     `Verdict: ${params.verdict.toUpperCase()} (${blocking.length} blocking, ${risks.length} risk, ${suggestions.length} suggestion)`,
     `Review ID: ${params.reviewId} | Profile: ${params.profileName} (${params.model}) | ${params.mode}${typeSuffix} | ${params.turns} turns | ${(params.durationMs / 1000).toFixed(1)}s`,
   ];
+  if (failoverLine) headerLines.push(failoverLine);
   if (params.reportPath) {
     headerLines.push(
       `Full Report: ${params.reportPath.replace(/\\/g, "/")} (on-demand only; do not read unless needed)`,

@@ -38,6 +38,7 @@ import {
 
 export interface AppStateSnapshot {
   active_profile_id: string | null;
+  auto_failover?: boolean;
   profiles: ProfilePublic[];
   total_history_count: number;
 }
@@ -77,6 +78,30 @@ export function ProfilesView({
     }
   };
 
+  const toggleAutoFailover = async (enabled: boolean) => {
+    try {
+      await call("app_set_failover_settings", { auto_failover: enabled });
+      await refresh();
+      toast(enabled ? "已开启自动故障切换" : "已关闭自动故障切换", "success");
+    } catch (e) {
+      toast((e as Error).message, "danger");
+    }
+  };
+
+  const moveProfile = async (idx: number, delta: -1 | 1) => {
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= state.profiles.length) return;
+    const ids = state.profiles.map((p) => p.id);
+    const [moved] = ids.splice(idx, 1);
+    ids.splice(targetIdx, 0, moved);
+    try {
+      await call("app_reorder_profiles", { profile_ids: ids });
+      await refresh();
+    } catch (e) {
+      toast((e as Error).message, "danger");
+    }
+  };
+
   const list = (
     <div className="plist">
       <div className="pane-head">
@@ -87,6 +112,21 @@ export function ProfilesView({
           新建
         </Button>
       </div>
+      {state.profiles.length > 0 && (
+        <div className="plist-failover">
+          <div className="plist-failover-text">
+            <div className="plist-failover-title">自动故障切换</div>
+            <div className="plist-failover-hint">
+              失败 2 次自动按顺序切至已启用源，成功后设为默认
+            </div>
+          </div>
+          <Switch
+            checked={state.auto_failover !== false}
+            onChange={(v) => void toggleAutoFailover(v)}
+            label="自动故障切换"
+          />
+        </div>
+      )}
       {state.profiles.length === 0 ? (
         <EmptyState
           icon="server"
@@ -101,14 +141,15 @@ export function ProfilesView({
         </EmptyState>
       ) : (
         <div className="plist-items" role="list">
-          {state.profiles.map((p) => {
+          {state.profiles.map((p, idx) => {
             const isActive = p.id === state.active_profile_id;
+            const enabled = p.failover_enabled !== false;
             return (
               <div
                 key={p.id}
                 role="listitem"
                 tabIndex={0}
-                className={`pitem${p.id === selected ? " is-selected" : ""}`}
+                className={`pitem${p.id === selected ? " is-selected" : ""}${!enabled ? " is-disabled" : ""}`}
                 onClick={() => setSelected(p.id)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -131,6 +172,7 @@ export function ProfilesView({
                   <div className="pitem-name">
                     <span className="truncate">{p.name}</span>
                     {isActive && <Badge tone="success">默认</Badge>}
+                    {!enabled && <Badge tone="neutral">已停用</Badge>}
                   </div>
                   <div className="pitem-meta">
                     <span className="proto-tag">{protocolMeta(p.protocol).short}</span>
@@ -138,6 +180,36 @@ export function ProfilesView({
                   </div>
                 </div>
                 <div className="pitem-trail">
+                  {state.profiles.length > 1 && (
+                    <span className="pitem-order">
+                      <button
+                        type="button"
+                        className="pitem-order-btn"
+                        aria-label="上移优先级"
+                        title="上移故障切换优先级"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void moveProfile(idx, -1);
+                        }}
+                      >
+                        <Icon name="arrowUp" size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pitem-order-btn"
+                        aria-label="下移优先级"
+                        title="下移故障切换优先级"
+                        disabled={idx === state.profiles.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void moveProfile(idx, 1);
+                        }}
+                      >
+                        <Icon name="arrowDown" size={12} />
+                      </button>
+                    </span>
+                  )}
                   {!p.has_api_key && (
                     <span className="warn-dot" title="未设置 API Key">
                       <Icon name="key" size={13} />
@@ -221,6 +293,7 @@ interface FormState {
   default_max_rounds: string;
   allowed_paths_text: string;
   denied_paths_text: string;
+  failover_enabled: boolean;
   max_tokens: string;
   timeout_s: string;
   headers: HeaderRow[];
@@ -251,6 +324,7 @@ function fromProfile(p?: ProfilePublic): FormState {
     default_max_rounds: String(p?.default_max_rounds ?? 6),
     allowed_paths_text: (p?.allowed_paths ?? []).join("\n"),
     denied_paths_text: (p?.denied_paths ?? []).join("\n"),
+    failover_enabled: p?.failover_enabled !== false,
     max_tokens: String(p?.max_tokens ?? 4096),
     timeout_s: String(Math.round((p?.timeout_ms ?? 120_000) / 1000)),
     headers: Object.entries(p?.custom_headers ?? {}).map(([k, v]) => ({ k, v })),
@@ -436,6 +510,7 @@ function ProfileEditor({
         default_max_rounds: Number(form.default_max_rounds) || 6,
         allowed_paths: parsePathLines(form.allowed_paths_text),
         denied_paths: parsePathLines(form.denied_paths_text),
+        failover_enabled: form.failover_enabled,
         custom_headers: headersToRecord(form.headers),
       });
       // Reset local form & clear plaintext key immediately after successful save
@@ -637,6 +712,22 @@ function ProfileEditor({
             </button>
           </div>
         </Field>
+
+        <div className="toggle-row">
+          <div className="toggle-text">
+            <div className="toggle-title">
+              <Icon name="refresh" size={14} /> 启用该源（参与自动故障切换）
+            </div>
+            <div className="field-hint">
+              默认启用；关闭后自动路由将跳过此源。切换成功后会自动将可用源设为默认配置档。
+            </div>
+          </div>
+          <Switch
+            checked={form.failover_enabled}
+            onChange={(v) => set("failover_enabled", v)}
+            label="启用该源"
+          />
+        </div>
       </Section>
 
       {/* Model */}

@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.5.1-10b981?style=flat-square" alt="Version 1.5.1" />
+    <img src="https://img.shields.io/badge/version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -46,6 +46,7 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
 - **Flexible Exploration Budgets**: 5 per-profile presets — **Light** (10 turns / 3m), **Standard** (25 turns / 6m), **Deep** (50 turns / 12m), **Unlimited** (unlimited turns / 20m), and **Custom**.
 - **Async Background Execution + Persistent Result Card**: Returns in `< 1s` with live progress polling and instant cancel, wakes AGY automatically on completion via `wait_job.py` (zero polling loops), and pins the final verdict card in chat via `show_review_result`.
 - **Automatic Retry & Stream Reconnect**: Built-in `5s → 10s → 15s` exponential backoff on transient TLS drops, mid-stream SSE disconnects, and HTTP `429 / 5xx` gateway errors — without losing prior exploration turns.
+- **Automatic Profile Failover**: Toggle each API profile enabled/disabled (all enabled by default) and set priority order in Settings. When the default source fails twice (timeout, network error, 5xx/429, HTTP 402/quota/balance exhausted, or auth failure), requests automatically route to the next enabled backup profile (carrying over sanitized cross-protocol tool context in `deep` mode) and promote the healthy winner to the default active profile.
 - **Pragmatic Signal-to-Noise Calibration**: Dual-layer first-principles calibration separates real bugs (`blocking` / `risk`) from optional `[Defensive]` guardrails (`suggestion`), keeping LGTM reviews clean while preserving every detail on demand.
 - **Project-Local Full Reports & Zero Git Pollution**: Saves readable full Markdown reports (with structured `Findings & Locations`) to `<repo>/.code-reviewer/reports/<review_id>.md` alongside a self-ignoring `.gitignore` (`*`). Supports 1-click card cleanup, multi-select batch delete, and clear-all (automatically removing empty `.code-reviewer/` folders).
 - **Private App-Only Settings & Multi-Protocol Proxy**: Manage multiple API profiles, fetch `/models`, test connections, configure reasoning/thinking effort & Fast mode, and choose `system` / `direct` / `custom` (`http://`, `https://`, `socks5://`) proxies inside the embedded MCP App UI. All credentials stay strictly in `visibility: ["app"]` tools and never reach the model.
@@ -97,7 +98,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.5.1.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
+1. Download `code-reviewer-v1.6.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -158,11 +159,11 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 npm run typecheck   # TypeScript check for server & UI
 npm run dev:ui      # Launch standalone UI preview with built-in mock backend
 npm run build       # Build dist/server.cjs + dist/ui.html and sync to local AGY plugins
-npm test            # Run full async MCP E2E & security regression suite (9 suites)
+npm test            # Run full async MCP E2E & security regression suite (10 suites)
 npm run pack        # Build, sync, and create release/code-reviewer-v<version>.zip
 ```
 
-Tagging a release (`git tag v1.5.1 && git push origin v1.5.1`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
+Tagging a release (`git tag v1.6.0 && git push origin v1.6.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
 
 See [UI_CONTRACT.md](UI_CONTRACT.md) for the MCP tool & UI bridge contract.
 

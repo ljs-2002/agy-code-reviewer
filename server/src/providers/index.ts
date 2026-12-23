@@ -17,7 +17,13 @@ import {
 import { callAnthropicMessages } from "./anthropic-messages.js";
 import { callOpenAiChat } from "./openai-chat.js";
 import { callOpenAiResponses } from "./openai-responses.js";
-import type { ProviderTurnRequest, ProviderTurnResponse } from "./types.js";
+import type {
+  ProviderConversationMessage,
+  ProviderRetryInfo,
+  ProviderToolDefinition,
+  ProviderTurnRequest,
+  ProviderTurnResponse,
+} from "./types.js";
 import {
   extractErrorMessage,
   resolveEndpointUrl,
@@ -30,7 +36,7 @@ const RETRYABLE_HTTP_STATUSES = new Set([
   408, 429, 500, 502, 503, 504, 520, 522, 523, 524,
 ]);
 
-function resolveRetryDelays(req: ProviderTurnRequest): number[] {
+export function resolveRetryDelays(req: { retryDelaysMs?: number[] }): number[] {
   if (req.retryDelaysMs !== undefined) {
     return req.retryDelaysMs;
   }
@@ -45,22 +51,97 @@ function resolveRetryDelays(req: ProviderTurnRequest): number[] {
   return DEFAULT_RETRY_DELAYS_MS;
 }
 
-function classifyRetryableError(err: unknown): string | null {
-  if (isAbortError(err)) return null;
+export interface ProviderFailureClassification {
+  retryable: boolean;
+  failoverEligible: boolean;
+  isBillingOrAuth: boolean;
+  reason: string;
+}
+
+const BILLING_QUOTA_RE =
+  /insufficient_quota|quota|billing|credit\s*balance|insufficient\s*balance|insufficient\s*funds|payment\s*required|out\s*of\s*credits|exceeded\s*your\s*current|余额不足|额度不足|欠费|资源包耗尽/i;
+
+export function classifyProviderFailure(
+  err: unknown,
+): ProviderFailureClassification {
+  if (isAbortError(err)) {
+    return {
+      retryable: false,
+      failoverEligible: false,
+      isBillingOrAuth: false,
+      reason: "",
+    };
+  }
   const msg = err instanceof Error ? err.message : String(err);
   const code =
     err && typeof err === "object" && "code" in err
       ? String((err as { code?: unknown }).code || "")
       : "";
 
-  // HTTP status errors from provider adapters ("HTTP 502: ...", "HTTP 429: ...")
   const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(msg);
   if (httpMatch) {
     const status = Number(httpMatch[1]);
-    if (!RETRYABLE_HTTP_STATUSES.has(status)) return null;
-    if (status === 429) return "请求限流 (HTTP 429)";
-    if (status === 408) return "网关等待超时 (HTTP 408)";
-    return `上游临时异常 (HTTP ${status})`;
+    if (BILLING_QUOTA_RE.test(msg) && [400, 402, 403, 429].includes(status)) {
+      return {
+        retryable: false,
+        failoverEligible: true,
+        isBillingOrAuth: true,
+        reason: `额度/余额不足 (HTTP ${status})`,
+      };
+    }
+    if (status === 402) {
+      return {
+        retryable: false,
+        failoverEligible: true,
+        isBillingOrAuth: true,
+        reason: "额度/余额不足 (HTTP 402)",
+      };
+    }
+    if (status === 401 || status === 403) {
+      return {
+        retryable: false,
+        failoverEligible: true,
+        isBillingOrAuth: true,
+        reason: `鉴权/权限异常 (HTTP ${status})`,
+      };
+    }
+    if (status === 404 || /model_not_found|does not exist|not found/i.test(msg)) {
+      return {
+        retryable: false,
+        failoverEligible: true,
+        isBillingOrAuth: true,
+        reason: `模型或端点不可用 (HTTP ${status})`,
+      };
+    }
+    if (RETRYABLE_HTTP_STATUSES.has(status)) {
+      const label =
+        status === 429
+          ? "请求限流 (HTTP 429)"
+          : status === 408
+            ? "网关等待超时 (HTTP 408)"
+            : `上游临时异常 (HTTP ${status})`;
+      return {
+        retryable: true,
+        failoverEligible: true,
+        isBillingOrAuth: false,
+        reason: label,
+      };
+    }
+    return {
+      retryable: false,
+      failoverEligible: status >= 500 || status === 400 && BILLING_QUOTA_RE.test(msg),
+      isBillingOrAuth: false,
+      reason: `HTTP ${status}`,
+    };
+  }
+
+  if (BILLING_QUOTA_RE.test(msg)) {
+    return {
+      retryable: false,
+      failoverEligible: true,
+      isBillingOrAuth: true,
+      reason: "额度/余额不足",
+    };
   }
 
   // TLS / TCP / proxy / mid-stream network disconnects
@@ -70,19 +151,44 @@ function classifyRetryableError(err: unknown): string | null {
       combined,
     )
   ) {
-    return "TLS/网络连接中断";
+    return {
+      retryable: true,
+      failoverEligible: true,
+      isBillingOrAuth: false,
+      reason: "TLS/网络连接中断",
+    };
   }
   if (/mid-stream|premature|aborted mid-stream|unexpected end/i.test(combined)) {
-    return "流式传输中断";
+    return {
+      retryable: true,
+      failoverEligible: true,
+      isBillingOrAuth: false,
+      reason: "流式传输中断",
+    };
   }
   if (/Request timed out/i.test(combined)) {
-    return "请求响应超时";
+    return {
+      retryable: true,
+      failoverEligible: true,
+      isBillingOrAuth: false,
+      reason: "请求响应超时",
+    };
   }
 
-  return null;
+  return {
+    retryable: false,
+    failoverEligible: true,
+    isBillingOrAuth: false,
+    reason: "上游响应异常",
+  };
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+function classifyRetryableError(err: unknown): string | null {
+  const cls = classifyProviderFailure(err);
+  return cls.retryable ? cls.reason : null;
+}
+
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(new RequestAbortedError());
   }
@@ -165,6 +271,222 @@ export async function callProviderTurn(
       }
     }
   }
+}
+
+export interface FailoverCallParams {
+  profile: ProfileStored;
+  fallbackProfiles?: ProfileStored[];
+  exhaustedProfileIds?: Set<string>;
+  systemPrompt: string;
+  messages: ProviderConversationMessage[];
+  tools?: ProviderToolDefinition[];
+  signal?: AbortSignal;
+  retryDelaysMs?: number[];
+  onRetry?: (info: ProviderRetryInfo & { profile: ProfileStored }) => void;
+  onFailoverAttempt?: (info: {
+    from: ProfileStored;
+    to: ProfileStored;
+    reason: string;
+    failuresOnSource: number;
+  }) => void;
+}
+
+export interface FailoverCallResult {
+  response: ProviderTurnResponse;
+  profile: ProfileStored;
+  switchedFrom?: { profile: ProfileStored; reason: string };
+}
+
+/**
+ * Strips protocol-specific `rawAssistantState` and normalizes tool call IDs so
+ * deep-mode conversations can seamlessly fail over across OpenAI Chat,
+ * OpenAI Responses, and Anthropic Messages without schema mismatches.
+ */
+export function sanitizeMessagesForFailover(
+  messages: ProviderConversationMessage[],
+): ProviderConversationMessage[] {
+  const idMap = new Map<string, string>();
+  let nextId = 1;
+  const mapId = (raw: string): string => {
+    const existing = idMap.get(raw);
+    if (existing) return existing;
+    const safe = /^[a-zA-Z0-9_-]{1,64}$/.test(raw) ? raw : `call_${nextId++}`;
+    idMap.set(raw, safe);
+    return safe;
+  };
+
+  return messages.map((msg) => {
+    if (msg.role === "assistant") {
+      return {
+        role: "assistant",
+        ...(msg.text !== undefined ? { text: msg.text } : {}),
+        ...(msg.toolCalls
+          ? {
+              toolCalls: msg.toolCalls.map((tc) => ({
+                ...tc,
+                id: mapId(tc.id),
+              })),
+            }
+          : {}),
+      };
+    }
+    if (msg.role === "tool_results" && msg.toolResults) {
+      return {
+        role: "tool_results",
+        toolResults: msg.toolResults.map((tr) => ({
+          ...tr,
+          callId: mapId(tr.callId),
+        })),
+      };
+    }
+    return msg;
+  });
+}
+
+function summarizeShortError(err: unknown, profile: ProfileStored): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactSecrets(raw, collectProfileSecrets(profile));
+  const flat = redacted.replace(/\s+/g, " ").trim();
+  return flat.length > 140 ? flat.slice(0, 137).trimEnd() + "…" : flat;
+}
+
+/**
+ * Executes a single provider turn with automatic failover routing:
+ * - When no eligible backup profiles exist, delegates directly to `callProviderTurn`
+ *   (preserving exact [5s, 10s, 15s] retry and fast-fail 401 behavior).
+ * - When backup profiles exist, tries each source up to 2 times before routing to the next
+ *   backup profile (carrying over sanitized cross-protocol conversation history).
+ */
+export async function callProviderTurnWithFailover(
+  params: FailoverCallParams,
+): Promise<FailoverCallResult> {
+  const backups = (params.fallbackProfiles ?? []).filter(
+    (p) =>
+      p.id !== params.profile.id &&
+      !params.exhaustedProfileIds?.has(p.id),
+  );
+
+  if (backups.length === 0) {
+    const response = await callProviderTurn({
+      profile: params.profile,
+      systemPrompt: params.systemPrompt,
+      messages: params.messages,
+      tools: params.tools,
+      signal: params.signal,
+      retryDelaysMs: params.retryDelaysMs,
+      onRetry: params.onRetry
+        ? (info) => params.onRetry!({ ...info, profile: params.profile })
+        : undefined,
+    });
+    return { response, profile: params.profile };
+  }
+
+  const retryDelays = resolveRetryDelays(params);
+  const candidates = [params.profile, ...backups];
+  const failureSummaries: string[] = [];
+  let initialReason = "";
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const cand = candidates[idx];
+    const isSwitched = idx > 0;
+    const turnMessages = isSwitched
+      ? sanitizeMessagesForFailover(params.messages)
+      : params.messages;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (params.signal?.aborted) {
+        throw new RequestAbortedError();
+      }
+      try {
+        const response = await callProviderTurnOnce({
+          profile: cand,
+          systemPrompt: params.systemPrompt,
+          messages: turnMessages,
+          tools: params.tools,
+          signal: params.signal,
+        });
+        return {
+          response,
+          profile: cand,
+          ...(isSwitched
+            ? {
+                switchedFrom: {
+                  profile: params.profile,
+                  reason: initialReason || "源连续失败 2 次",
+                },
+              }
+            : {}),
+        };
+      } catch (err) {
+        if (params.signal?.aborted || isAbortError(err)) {
+          throw err;
+        }
+        const cls = classifyProviderFailure(err);
+        const shortErr = summarizeShortError(err, cand);
+        const reasonText = cls.reason || shortErr;
+
+        if (!cls.failoverEligible) {
+          throw err;
+        }
+
+        if (attempt === 0) {
+          const baseDelay = retryDelays[0] ?? 5_000;
+          const delayMs = cls.isBillingOrAuth
+            ? Math.min(1_000, baseDelay)
+            : baseDelay;
+          try {
+            params.onRetry?.({
+              phase: "waiting",
+              attempt: 1,
+              maxRetries: 1,
+              delayMs,
+              reason: reasonText,
+              profile: cand,
+            });
+          } catch {
+            // ignore callback errors
+          }
+          await sleepWithAbort(delayMs, params.signal);
+          try {
+            params.onRetry?.({
+              phase: "retrying",
+              attempt: 1,
+              maxRetries: 1,
+              delayMs,
+              reason: reasonText,
+              profile: cand,
+            });
+          } catch {
+            // ignore callback errors
+          }
+          continue;
+        }
+
+        // 2nd failure on this source -> mark exhausted and fail over to next candidate
+        params.exhaustedProfileIds?.add(cand.id);
+        failureSummaries.push(`${cand.name} (${cand.model}): ${shortErr}`);
+        if (idx === 0) {
+          initialReason = reasonText;
+        }
+        if (idx + 1 < candidates.length) {
+          try {
+            params.onFailoverAttempt?.({
+              from: cand,
+              to: candidates[idx + 1],
+              reason: reasonText,
+              failuresOnSource: 2,
+            });
+          } catch {
+            // ignore callback errors
+          }
+        }
+      }
+    }
+  }
+
+  throw new Error(
+    `所有可用源均尝试失败（各失败 2 次）：${failureSummaries.join("；")}`,
+  );
 }
 
 export async function fetchModelsForProfile(

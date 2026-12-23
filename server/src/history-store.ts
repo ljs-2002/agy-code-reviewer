@@ -5,6 +5,7 @@ import type {
   ConsensusStatus,
   DiscussionQuestion,
   DiscussionRoundRecord,
+  FailoverEvent,
   ReviewDetailRecord,
   ReviewSummaryRecord,
   ReviewVerdict,
@@ -369,6 +370,7 @@ function sanitizeDetailRecord(raw: unknown): ReviewDetailRecord | null {
       : undefined,
     allowed_paths: sanitizeStringArray(r.allowed_paths),
     denied_paths: sanitizeStringArray(r.denied_paths),
+    failover_events: sanitizeFailoverEvents(r.failover_events),
     mode: r.mode === "quick" ? "quick" : "deep",
     review_type:
       r.review_type === "plan" ||
@@ -453,6 +455,28 @@ function sanitizeOpenQuestions(v: unknown): DiscussionQuestion[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function sanitizeFailoverEvents(v: unknown): FailoverEvent[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: FailoverEvent[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.to_profile_id !== "string" || !o.to_profile_id.trim()) continue;
+    out.push({
+      from_profile_id: typeof o.from_profile_id === "string" ? o.from_profile_id : "",
+      from_profile_name: typeof o.from_profile_name === "string" ? o.from_profile_name : "",
+      from_model: typeof o.from_model === "string" ? o.from_model : "",
+      to_profile_id: o.to_profile_id,
+      to_profile_name: typeof o.to_profile_name === "string" ? o.to_profile_name : "",
+      to_model: typeof o.to_model === "string" ? o.to_model : "",
+      reason: typeof o.reason === "string" ? o.reason : "",
+      turn: typeof o.turn === "number" && Number.isFinite(o.turn) ? Math.max(1, Math.round(o.turn)) : 1,
+      switched_at: typeof o.switched_at === "string" ? o.switched_at : "",
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function sanitizeStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   const out = v
@@ -479,6 +503,7 @@ function toSummary(r: ReviewDetailRecord): ReviewSummaryRecord {
     files: r.files,
     allowed_paths: r.allowed_paths,
     denied_paths: r.denied_paths,
+    failover_events: r.failover_events,
     mode: r.mode,
     review_type: r.review_type ?? "code",
     profile_id: r.profile_id,
@@ -646,6 +671,15 @@ function formatFullMarkdownReportFile(record: ReviewDetailRecord): string {
   }
   if (record.denied_paths && record.denied_paths.length > 0) {
     lines.push(`- **Denied Paths**: ${record.denied_paths.map((f) => `\`${f}\``).join(", ")}`);
+  }
+  if (record.failover_events && record.failover_events.length > 0) {
+    const summary = record.failover_events
+      .map(
+        (ev) =>
+          `${ev.from_profile_name} (\`${ev.from_model}\`) → ${ev.to_profile_name} (\`${ev.to_model}\`, ${ev.reason})`,
+      )
+      .join("; ");
+    lines.push(`- **Failover**: ${summary} *(promoted to default)*`);
   }
   lines.push("", "---");
 

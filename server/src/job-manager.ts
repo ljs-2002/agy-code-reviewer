@@ -253,7 +253,10 @@ export class JobManager {
     req: CrossReviewRequest,
   ): Promise<void> {
     const startMs = Date.parse(entry.record.started_at);
-    const secretsToRedact = collectProfileSecrets(req.profile);
+    const secretsToRedact = [
+      ...collectProfileSecrets(req.profile),
+      ...(req.fallback_profiles ?? []).flatMap((p) => collectProfileSecrets(p)),
+    ];
 
     const updateRecord = (
       patch: Partial<JobProgressRecord>,
@@ -278,6 +281,9 @@ export class JobManager {
       const reviewRecord = await runCrossReview(req, this.historyStore, {
         signal: entry.controller.signal,
         onProgress: (u) => {
+          const nextEvents = u.failover_event
+            ? [...(entry.record.failover_events ?? []), u.failover_event]
+            : undefined;
           updateRecord(
             {
               ...(u.step !== undefined ? { step: u.step } : {}),
@@ -285,6 +291,13 @@ export class JobManager {
               ...(u.current_action !== undefined
                 ? { current_action: u.current_action }
                 : {}),
+              ...(u.profile_id !== undefined ? { profile_id: u.profile_id } : {}),
+              ...(u.profile_name !== undefined
+                ? { profile_name: u.profile_name }
+                : {}),
+              ...(u.protocol !== undefined ? { protocol: u.protocol } : {}),
+              ...(u.model !== undefined ? { model: u.model } : {}),
+              ...(nextEvents ? { failover_events: nextEvents } : {}),
             },
             u.trace_entry,
           );
@@ -310,6 +323,11 @@ export class JobManager {
         duration_ms: reviewRecord.duration_ms,
         turns: reviewRecord.turns,
         review_id: reviewRecord.id,
+        profile_id: reviewRecord.profile_id,
+        profile_name: reviewRecord.profile_name,
+        protocol: reviewRecord.protocol,
+        model: reviewRecord.model,
+        failover_events: reviewRecord.failover_events,
         session_id: reviewRecord.session_id,
         round: reviewRecord.round,
         max_rounds: reviewRecord.max_rounds,

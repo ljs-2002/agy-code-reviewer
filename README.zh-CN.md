@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.5.1-10b981?style=flat-square" alt="Version 1.5.1" />
+    <img src="https://img.shields.io/badge/version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -46,6 +46,7 @@
 - **灵活探索预算预设**：按配置档自由选择 5 档预算 —— **轻量**（10 轮 / 3m）、**标准**（25 轮 / 6m）、**深度**（50 轮 / 12m）、**不限轮数**（不限 / 20m）与 **自定义**。
 - **异步后台执行 + 永久保留结果卡片**：`< 1s` 返回任务并渲染实时进度卡片（支持随时取消、抗跨机时钟偏差）；通过 `wait_job.py` 后台哨兵自动唤醒主对话（零轮询空转），完成后调用 `show_review_result` 让最终结果卡片永久留在对话中。
 - **自动退避重连 + 流式断连恢复**：遇到 TLS 握手瞬断、SSE 流式中途断连或上游 `HTTP 429 / 5xx` 时，自动按 `5s → 10s → 15s` 退避重试当前轮次（最多 3 次），并在卡片上实时提示重连状态，不丢前面已完成的探索上下文。
+- **自动多源故障切换（Failover）**：每个配置档均可在设置界面单独开关是否启用（默认全部启用），并支持调整切换优先级。默认源连续失败 **2 次**（超时、网络错误、5xx/429、欠费/余额不足/HTTP 402 或鉴权失败）后，自动路由至下一个已启用的备用源继续请求（`deep` 模式自动清理跨协议消息格式保留上下文），成功后自动将可用源切换为默认配置档。
 - **务实去噪（双层抑制过度防御）**：基于第一性原理区分真实 Bug（`blocking` / `risk`）与可选防御性加固（`[Defensive]` 归入 `suggestion`），同时通过常驻规则 `rules/AGENTS.md` 默认过滤过度防御噪音，无需每次手动提醒。
 - **项目内完整长报告 + 一键/多选彻底清理**：自动在 `<repo>/.code-reviewer/reports/<review_id>.md` 输出含 `Findings & Locations` 的完整 Markdown 报告并生成 `.gitignore`（`*`）确保 `git status` 零污染；支持在结果卡片直接「清理文件」，或在历史面板「多选删除 / 一键清空」（删完最后一份自动移除空的 `.code-reviewer/` 目录）。
 - **私有配置面板 + 多协议代理**：内置 MCP App 可视化面板（侧边栏全局页 & 侧栏 `+` 菜单），支持多配置档管理、一键拉取 `/models`、实时连接测试、思考强度 / Fast 模式与 `system` / `direct` / `custom`（`http://`、`https://`、`socks5://`）代理；所有配置与密钥均隔离在 `visibility: ["app"]` 工具内，永不暴露给主模型。
@@ -97,7 +98,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.5.1.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.6.0.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -158,11 +159,11 @@ npm run build
 npm run typecheck   # 服务端与前端 TypeScript 严格检查
 npm run dev:ui      # 启动带内置 Mock 数据的前端独立预览
 npm run build       # 构建 dist/server.cjs + dist/ui.html 并同步到本机 AGY 插件目录
-npm test            # 运行全部 9 组异步 MCP E2E 与安全回归测试
+npm test            # 运行全部 10 组异步 MCP E2E 与安全回归测试
 npm run pack        # 构建、同步并打包 release/code-reviewer-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v1.5.1 && git push origin v1.5.1`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+推送版本标签（例如 `git tag v1.6.0 && git push origin v1.6.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 前后端接口契约详见 [UI_CONTRACT.md](UI_CONTRACT.md)。
 

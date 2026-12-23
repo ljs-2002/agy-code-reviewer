@@ -50,7 +50,7 @@ export default function App() {
       return;
     }
 
-    const app = new McpApp({ name: "Code Reviewer", version: "1.5.1" }, {});
+    const app = new McpApp({ name: "Code Reviewer", version: "1.6.0" }, {});
 
     // Handlers must be registered before connect().
     app.ontoolinput = (params) => {

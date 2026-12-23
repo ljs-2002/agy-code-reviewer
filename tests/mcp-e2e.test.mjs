@@ -2093,3 +2093,293 @@ test("File Access Control (allowlist / denylist): profile + per-call enforcement
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Automatic Profile Failover: routes to enabled backup after 2 failures (504/402), skips disabled sources, preserves cross-protocol deep context, and promotes winner to active", async () => {
+  const hits = {
+    a: 0,
+    b: 0,
+    c: 0,
+    d: 0,
+    e: 0,
+  };
+  let capturedAnthropicBody = null;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : null;
+
+      // Scenario A Primary (Profile A): always 504 Gateway Timeout
+      if (req.url === "/src-a/v1/chat/completions") {
+        hits.a++;
+        res.writeHead(504, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Gateway Timeout" } }));
+        return;
+      }
+      // Scenario A Backup (Profile B): succeeds cleanly
+      if (req.url === "/src-b/v1/chat/completions") {
+        hits.b++;
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Handled cleanly by backup Profile B.",
+          findings: [],
+          markdown_report: "# LGTM\n\nFailover B succeeded.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: okJson }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+
+      // Scenario B Primary (Profile C, openai_responses):
+      // Turn 1 returns a tool call + reasoning item; Turn 2 returns HTTP 402 ("余额不足") twice!
+      if (req.url === "/src-c/v1/responses") {
+        hits.c++;
+        if (hits.c === 1) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          const ev = {
+            type: "response.completed",
+            response: {
+              id: "resp_1",
+              status: "completed",
+              output: [
+                {
+                  type: "reasoning",
+                  id: "rs_1",
+                  encrypted_content: "opaque-responses-blob",
+                  summary: [],
+                },
+                {
+                  type: "function_call",
+                  call_id: "fc_calc_read",
+                  name: "read_file",
+                  arguments: JSON.stringify({ file_path: "src/calc.js" }),
+                },
+              ],
+            },
+          };
+          res.write(`event: response.completed\ndata: ${JSON.stringify(ev)}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(402, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Insufficient balance / 余额不足" } }));
+        return;
+      }
+
+      // Scenario B Disabled Source (Profile E): must NEVER be called
+      if (req.url === "/src-e/v1/chat/completions") {
+        hits.e++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+
+      // Scenario B Enabled Cross-Protocol Backup (Profile D, anthropic_messages)
+      if (req.url === "/src-d/v1/messages") {
+        hits.d++;
+        capturedAnthropicBody = body;
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Mid-review cross-protocol failover to Anthropic D succeeded.",
+          findings: [],
+          markdown_report: "# LGTM\n\nFailover D succeeded.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: okJson } })}\n\n`);
+        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 20 } })}\n\n`);
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-failover-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    env: { ...process.env, CODE_REVIEWER_RETRY_DELAYS_MS: "20,40,60" },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "failover-test", version: "1.6.0" });
+
+  try {
+    await client.connect(transport);
+
+    const profA = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Source A (504)",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/src-a/v1`,
+        api_key: "sk-a-1234",
+        model: "model-a",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    })).structuredContent.profile;
+    const profB = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Source B (OK)",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/src-b/v1`,
+        api_key: "sk-b-1234",
+        model: "model-b",
+        proxy_mode: "direct",
+      },
+    })).structuredContent.profile;
+
+    // Scenario A: Source A fails twice (504) -> routes to B -> succeeds -> promotes B to active_profile_id!
+    const startA = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Test 2-strike failover on 504", mode: "quick" },
+    });
+    const { stdout: outA } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startA.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(hits.a, 2, "Source A must be tried exactly 2 times before failing over");
+    assert.equal(hits.b, 1, "Source B must succeed on attempt 1");
+    assert.ok(outA.includes("Failover:"), `Expected Failover summary line in stdout:\n${outA}`);
+    assert.ok(outA.includes("Source B (OK)"), `Expected winning profile name in stdout:\n${outA}`);
+    const listAfterA = (await client.callTool({ name: "app_list_profiles", arguments: {} })).structuredContent;
+    assert.equal(listAfterA.active_profile_id, profB.id, "Winning backup B must become default active profile");
+
+    // Subsequent call goes DIRECTLY to B (0 additional hits on A!)
+    const startA2 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Next request uses promoted default B", mode: "quick" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startA2.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(hits.a, 2, "Old dead Source A must NOT be retried after promotion to B");
+    assert.equal(hits.b, 2, "Promoted default Source B must handle the next request directly");
+
+    // Scenario B: Mid-deep-review HTTP 402 (余额不足) x2 on Responses C -> skips disabled E -> routes to Anthropic D!
+    const profC = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Source C (Responses 402)",
+        protocol: "openai_responses",
+        base_url: `${baseUrl}/src-c/v1`,
+        api_key: "sk-c-1234",
+        model: "model-c",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    })).structuredContent.profile;
+    const profE = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Source E (Disabled)",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/src-e/v1`,
+        api_key: "sk-e-1234",
+        model: "model-e",
+        failover_enabled: false,
+        proxy_mode: "direct",
+      },
+    })).structuredContent.profile;
+    const profD = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Source D (Anthropic OK)",
+        protocol: "anthropic_messages",
+        base_url: `${baseUrl}/src-d`,
+        api_key: "sk-d-1234",
+        model: "claude-d",
+        failover_enabled: true,
+        proxy_mode: "direct",
+      },
+    })).structuredContent.profile;
+
+    // Reorder so order is C -> E (disabled) -> D (enabled) -> A -> B
+    const reordered = (await client.callTool({
+      name: "app_reorder_profiles",
+      arguments: { profile_ids: [profC.id, profE.id, profD.id, profA.id, profB.id] },
+    })).structuredContent;
+    assert.equal(reordered.profiles[0].id, profC.id);
+    assert.equal(reordered.profiles[1].id, profE.id);
+    assert.equal(reordered.profiles[1].failover_enabled, false);
+    assert.equal(reordered.profiles[2].id, profD.id);
+
+    const startB = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Test deep cross-protocol failover on 402", mode: "deep" },
+    });
+    const { stdout: outB } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startB.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(hits.c, 3, "Source C: 1 tool-call turn + 2 failed 402 turns");
+    assert.equal(hits.e, 0, "Disabled Source E must be skipped completely");
+    assert.equal(hits.d, 1, "Enabled Source D must finish Turn 2 cleanly");
+    assert.ok(outB.includes("claude-d"), `Expected failover model claude-d in output:\n${outB}`);
+
+    // Verify Anthropic D received sanitized tool_use / tool_result WITHOUT Responses opaque reasoning blob
+    const anthropicWire = JSON.stringify(capturedAnthropicBody);
+    assert.ok(!anthropicWire.includes("opaque-responses-blob"), "Must strip rawAssistantState across protocols");
+    assert.ok(anthropicWire.includes("tool_use") && anthropicWire.includes("tool_result"), "Must preserve tool call & result history");
+    assert.ok(anthropicWire.includes("export function add"), "Must carry over Turn 1 read_file output");
+
+    const listAfterB = (await client.callTool({ name: "app_list_profiles", arguments: {} })).structuredContent;
+    assert.equal(listAfterB.active_profile_id, profD.id, "Winning backup D must be promoted to active default");
+
+    const progB = (await client.callTool({ name: "get_job_progress", arguments: { job_id: startB.structuredContent.job_id } })).structuredContent.job;
+    const detailB = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: progB.review_id } })).structuredContent.record;
+    assert.equal(detailB.profile_id, profD.id);
+    assert.equal(detailB.failover_events?.length, 1);
+    assert.equal(detailB.failover_events[0].from_profile_id, profC.id);
+    assert.equal(detailB.failover_events[0].to_profile_id, profD.id);
+
+    // Scenario C: disabling auto_failover stops routing from dead Source A to healthy backups
+    await client.callTool({ name: "app_set_active_profile", arguments: { id: profA.id } });
+    await client.callTool({ name: "app_set_failover_settings", arguments: { auto_failover: false } });
+    const hitsBBefore = hits.b;
+    const startC = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Verify auto_failover=false stops routing", mode: "quick" },
+    });
+    let failedWhenDisabled = false;
+    try {
+      await execFileAsync(
+        PYTHON_BIN,
+        [WAIT_SCRIPT, startC.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+        { timeout: 15_000 },
+      );
+    } catch (err) {
+      failedWhenDisabled = true;
+      assert.equal(err.code, 1);
+    }
+    assert.ok(failedWhenDisabled, "Must fail without switching when auto_failover=false");
+    assert.equal(hits.b, hitsBBefore, "Must NOT route to backup B when auto_failover=false");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
