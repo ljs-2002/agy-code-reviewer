@@ -2955,3 +2955,187 @@ test("Structured Output Reliability & Cache Telemetry: submit_review tool, leadi
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Cross-Round Verified Codebase Memory: codebase_notes carry-forward, recent-round full markdown retention, and mtime:size modified/unchanged detection", async () => {
+  const capturedBodies = [];
+  let reqNum = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        capturedBodies.push(body);
+        reqNum++;
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+        // Round 1 Turn 1: batch-read src/calc.js and src/helper.js
+        if (reqNum === 1) {
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "tc_mem_r1_read",
+                  type: "function",
+                  function: {
+                    name: "read_files",
+                    arguments: JSON.stringify({
+                      items: [{ file_path: "src/calc.js" }, { file_path: "src/helper.js" }],
+                    }),
+                  },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Round 1 Turn 2: submit_review with codebase_notes + unique markdown anchor
+        if (reqNum === 2) {
+          const r1Args = {
+            verdict: "approve_with_notes",
+            consensus_status: "needs_reply",
+            summary: "R1 completed initial audit.",
+            open_questions: [{ target: "technical", question: "Confirm zero-denominator policy?" }],
+            findings: [{
+              severity: "risk",
+              title: "Division guard missing",
+              file: "src/calc.js",
+              line: "4",
+              detail: "divide(a, b) lacks explicit b === 0 handling.",
+              suggestion: "Throw RangeError or return NaN explicitly.",
+            }],
+            markdown_report: "## Round 1 Derivation\n\nDERIVATION_ANCHOR_R1: Verified exact call path across calc.js and helper.js.",
+            codebase_notes: "VERIFIED_NOTES_R1: src/calc.js:1-6 defines divide(a, b); src/helper.js:1-3 exports normalize(x).",
+          };
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "tc_mem_r1_submit",
+                  type: "function",
+                  function: { name: "submit_review", arguments: JSON.stringify(r1Args) },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Round 2 Turn 1: immediately submit converged conclusion
+        const r2Args = {
+          verdict: "lgtm",
+          consensus_status: "converged",
+          summary: "R2 converged using carried-forward notes.",
+          open_questions: [],
+          findings: [],
+          markdown_report: "## Round 2 Converged\n\nRe-checked modified calc.js, trusted unchanged helper.js.",
+        };
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "tc_mem_r2_submit",
+                type: "function",
+                function: { name: "submit_review", arguments: JSON.stringify(r2Args) },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+        })}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-mem-data-"));
+  const repoDir = createTempGitRepo();
+  fs.writeFileSync(path.join(repoDir, "src", "helper.js"), "export function normalize(x) { return x; }\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add helper.js"], { cwd: repoDir, stdio: "ignore" });
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "mem-test", version: "1.8.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Mem Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-mem-1234",
+        model: "gpt-6.3-astra",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    // Round 1
+    const s1 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Discuss division guard and helper normalization", mode: "deep", review_type: "discuss" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s1.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    const p1 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: s1.structuredContent.job_id } })).structuredContent.job;
+    const d1 = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: p1.review_id } })).structuredContent.record;
+    assert.ok(d1.rounds[0].codebase_notes?.includes("VERIFIED_NOTES_R1"), "R1 must persist codebase_notes");
+    assert.ok(d1.rounds[0].file_fingerprints?.["src/calc.js"], "R1 must snapshot src/calc.js fingerprint");
+    assert.ok(d1.rounds[0].file_fingerprints?.["src/helper.js"], "R1 must snapshot src/helper.js fingerprint");
+
+    // Mutate src/calc.js (both content length and mtime), leave src/helper.js untouched
+    const calcPath = path.join(repoDir, "src", "calc.js");
+    fs.writeFileSync(calcPath, "export function divide(a, b) {\n  if (b === 0) throw new RangeError('zero');\n  return a / b;\n}\n", "utf8");
+
+    // Round 2
+    const s2 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, session_id: d1.id, intent: "Updated calc.js with RangeError guard.", mode: "deep", review_type: "discuss" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s2.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+
+    const r2Body = capturedBodies[2];
+    const r2FoldedAsst = String(r2Body.messages.find((m) => m.role === "assistant")?.content || "");
+    const r2UserMsg = String(r2Body.messages.filter((m) => m.role === "user").at(-1)?.content || "");
+
+    assert.ok(r2FoldedAsst.includes("DERIVATION_ANCHOR_R1"), `Most recent round markdown must be preserved:\n${r2FoldedAsst}`);
+    assert.ok(r2UserMsg.includes("Carried-Forward Verified Codebase Memory"), "R2 user prompt must include carry-forward memory header");
+    assert.ok(r2UserMsg.includes("VERIFIED_NOTES_R1"), "R2 user prompt must carry forward R1 codebase_notes");
+    const modLine = r2UserMsg.split(/\r?\n/).find((l) => l.includes("MODIFIED on disk")) || "";
+    const unchLine = r2UserMsg.split(/\r?\n/).find((l) => l.includes("UNCHANGED on disk")) || "";
+    assert.ok(modLine.includes("src/calc.js"), `src/calc.js must be flagged MODIFIED, got: ${modLine}`);
+    assert.ok(unchLine.includes("src/helper.js"), `src/helper.js must be flagged UNCHANGED, got: ${unchLine}`);
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

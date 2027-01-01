@@ -190,6 +190,8 @@ export interface DiscussionRoundRecord {
   open_questions: DiscussionQuestion[];
   consensus_status: ConsensusStatus;
   inspected_files: string[];
+  codebase_notes?: string;
+  file_fingerprints?: Record<string, string>;
   turns: number;
   duration_ms: number;
   usage?: ReviewUsage;

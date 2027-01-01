@@ -819,6 +819,64 @@ export class RepoSandbox {
     return path.relative(this.repoRoot, absPath).split(path.sep).join("/");
   }
 
+  snapshotFileFingerprints(relPaths: string[]): Record<string, string> {
+    const out: Record<string, string> = {};
+    const seen = new Set<string>();
+    for (const raw of relPaths) {
+      if (seen.size >= 60) break;
+      const p = String(raw || "").trim();
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      try {
+        const abs = this.resolveSafePath(p);
+        const stat = fs.statSync(abs);
+        if (!stat.isFile()) continue;
+        const norm = this.toRelPosix(abs);
+        if (isSensitiveSecretFile(norm) || !this.accessPolicy.isFileAllowed(norm)) {
+          continue;
+        }
+        out[norm] = `${Math.round(stat.mtimeMs)}:${stat.size}`;
+      } catch {
+        // skip directories, missing, or policy-denied paths
+      }
+    }
+    return out;
+  }
+
+  diffFileFingerprints(prev: Record<string, string>): {
+    unchanged: string[];
+    modified: string[];
+    removed: string[];
+  } {
+    const unchanged: string[] = [];
+    const modified: string[] = [];
+    const removed: string[] = [];
+    for (const [relPath, oldFp] of Object.entries(prev)) {
+      try {
+        const abs = this.resolveSafePath(relPath);
+        const stat = fs.statSync(abs);
+        if (!stat.isFile()) {
+          removed.push(relPath);
+          continue;
+        }
+        const norm = this.toRelPosix(abs);
+        if (isSensitiveSecretFile(norm) || !this.accessPolicy.isFileAllowed(norm)) {
+          removed.push(relPath);
+          continue;
+        }
+        const curFp = `${Math.round(stat.mtimeMs)}:${stat.size}`;
+        if (curFp === oldFp) {
+          unchanged.push(relPath);
+        } else {
+          modified.push(relPath);
+        }
+      } catch {
+        removed.push(relPath);
+      }
+    }
+    return { unchanged, modified, removed };
+  }
+
   async executeTool(
     name: string,
     args: Record<string, unknown>,

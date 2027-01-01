@@ -157,7 +157,7 @@ const SYSTEM_PROMPT_DISCUSS = `You are an independent, pragmatic principal engin
 Your job is to co-design, stress-test, and iteratively converge on the best practical design, algorithm, or architecture — NOT merely dump a one-way checklist.
 
 Rules:
-1. Ground every argument in the actual repository using your read-only repository tools. ALWAYS cite exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) for code-specific points.
+1. Ground every argument in the actual repository using your read-only repository tools. On Round 2+, trust the carried-forward \`codebase_notes\` for any file confirmed UNCHANGED on disk (do NOT re-read unchanged files unless you need unquoted line ranges); DO re-read any file marked MODIFIED on disk. ALWAYS cite exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) for code-specific points.
 2. **Strict Question Discipline**:
    - NEVER ask your partner questions you can answer yourself by reading files in the repository!
    - Use \`open_questions\` ONLY for:
@@ -194,7 +194,8 @@ Rules:
       "suggestion": "Concrete design step, option, or revision."
     }
   ],
-  "markdown_report": "Detailed Markdown notes for this round (position, comparison of options, concrete sketch, cited \`file:line\`)."
+  "markdown_report": "Detailed Markdown notes for this round (position, comparison of options, concrete sketch, cited \`file:line\`).",
+  "codebase_notes": "Compact (1-4 KB) high-density verified codebase cheat-sheet to carry into the next round: key file:start-end locations, core functions/invariants, and measured numbers from artifacts/logs (merge/update prior notes; omit or leave empty on final converged round)."
 }`;
 
 function buildSubmitReviewTool(isSessionMode: boolean): ProviderToolDefinition {
@@ -280,6 +281,15 @@ function buildSubmitReviewTool(isSessionMode: boolean): ProviderToolDefinition {
       description:
         "Complete detailed Markdown report citing exact relative/path:line.",
     },
+    ...(isSessionMode
+      ? {
+          codebase_notes: {
+            type: "string",
+            description:
+              "Compact (1-4 KB) high-density verified codebase cheat-sheet carried into the next discussion round so unchanged files do not need to be re-read: key file:start-end ranges, core functions/invariants, and measured numbers from artifacts. Merge/update prior notes; omit or leave empty when converged.",
+          },
+        }
+      : {}),
   };
 
   return {
@@ -577,6 +587,11 @@ export async function runCrossReview(
     return result.response;
   };
 
+  const carryForwardMemory =
+    isSessionMode && priorRounds.length > 0
+      ? buildCarryForwardMemorySection(priorRounds, sandbox)
+      : null;
+
   if (req.mode === "quick") {
     turns = 1;
     const quickController = new AbortController();
@@ -603,6 +618,7 @@ export async function runCrossReview(
         maxRounds,
         accessNotice,
         isGitRepo,
+        carryForwardMemory,
       );
       checkAborted();
       emit({
@@ -680,6 +696,7 @@ export async function runCrossReview(
       accessNotice,
       prefetchContext,
       isGitRepo,
+      carryForwardMemory,
     );
     const messages: ProviderConversationMessage[] = [
       ...priorMessages,
@@ -1099,7 +1116,7 @@ export async function runCrossReview(
 
 Preserve:
 - every finding/issue with its exact repo-relative \`file\`, \`line\` (or range), substantive \`detail\`, and concrete \`suggestion\`;
-${isSessionMode ? "- `consensus_status` ('open' | 'needs_reply' | 'converged') and every open question in `open_questions` with target 'technical' or 'needs_user';\n" : ""}- a concise 1-2 sentence \`summary\` (never raw JSON) and complete \`markdown_report\`.
+${isSessionMode ? "- `consensus_status` ('open' | 'needs_reply' | 'converged'), every open question in `open_questions` with target 'technical' or 'needs_user', and `codebase_notes` (if present);\n" : ""}- a concise 1-2 sentence \`summary\` (never raw JSON) and complete \`markdown_report\`.
 
 Draft output to convert:
 ${boundedRaw}`;
@@ -1165,6 +1182,8 @@ ${boundedRaw}`;
       finalConsensus = finalOpenQuestions.length > 0 ? "needs_reply" : "open";
     }
 
+    const roundInspectedFiles = extractInspectedFiles(toolTrace);
+    const roundFingerprints = sandbox.snapshotFileFingerprints(roundInspectedFiles);
     const thisRound: DiscussionRoundRecord = {
       round: currentRound,
       created_at: nowIso,
@@ -1176,7 +1195,11 @@ ${boundedRaw}`;
       findings: parsed.findings,
       open_questions: finalOpenQuestions,
       consensus_status: finalConsensus,
-      inspected_files: extractInspectedFiles(toolTrace),
+      inspected_files: roundInspectedFiles,
+      ...(parsed.codebaseNotes ? { codebase_notes: parsed.codebaseNotes } : {}),
+      ...(Object.keys(roundFingerprints).length > 0
+        ? { file_fingerprints: roundFingerprints }
+        : {}),
       turns,
       duration_ms: durationMs,
       usage: finalUsage,
@@ -1404,7 +1427,7 @@ function extractInspectedFiles(trace: ToolTraceEntry[]): string[] {
   const out: string[] = [];
   const push = (raw: string) => {
     const clean = raw.trim();
-    if (clean && !seen.has(clean) && out.length < 30) {
+    if (clean && !seen.has(clean) && out.length < 60) {
       seen.add(clean);
       out.push(clean);
     }
@@ -1455,19 +1478,99 @@ function mergeUsage(
   };
 }
 
-function formatFoldedAssistantRound(r: DiscussionRoundRecord): string {
+function truncateUtf8Bytes(
+  str: string,
+  maxBytes: number,
+  suffix: string,
+): string {
+  const buf = Buffer.from(str, "utf8");
+  if (buf.byteLength <= maxBytes) return str;
+  return buf.subarray(0, maxBytes).toString("utf8") + suffix;
+}
+
+function buildCarryForwardMemorySection(
+  priorRounds: DiscussionRoundRecord[],
+  sandbox: RepoSandbox,
+): string | null {
+  let latestNotes: string | undefined;
+  let notesRound: number | undefined;
+  for (let i = priorRounds.length - 1; i >= 0; i--) {
+    const n = priorRounds[i].codebase_notes?.trim();
+    if (n) {
+      latestNotes = n;
+      notesRound = priorRounds[i].round;
+      break;
+    }
+  }
+
+  const mergedFingerprints: Record<string, string> = {};
+  for (const r of priorRounds) {
+    if (!r.file_fingerprints) continue;
+    for (const [k, v] of Object.entries(r.file_fingerprints)) {
+      if (v) mergedFingerprints[k] = v;
+    }
+  }
+
+  const hasFingerprints = Object.keys(mergedFingerprints).length > 0;
+  if (!latestNotes && !hasFingerprints) return null;
+
+  const lines: string[] = ["## Carried-Forward Verified Codebase Memory"];
+
+  if (hasFingerprints) {
+    const fpDiff = sandbox.diffFileFingerprints(mergedFingerprints);
+    if (fpDiff.modified.length > 0) {
+      lines.push(
+        `**MODIFIED on disk since last inspected (RE-READ if relevant):** ${fpDiff.modified.join(", ")}`,
+      );
+    }
+    if (fpDiff.removed.length > 0) {
+      lines.push(
+        `**Removed/renamed since last inspected:** ${fpDiff.removed.join(", ")}`,
+      );
+    }
+    if (fpDiff.unchanged.length > 0) {
+      const cap = 45;
+      const shown = fpDiff.unchanged.slice(0, cap).join(", ");
+      const extra =
+        fpDiff.unchanged.length > cap
+          ? ` (+${fpDiff.unchanged.length - cap} more)`
+          : "";
+      lines.push(
+        `**UNCHANGED on disk since last inspected (trust notes below; do NOT re-read unless you need unquoted lines):** ${shown}${extra}`,
+      );
+    }
+  }
+
+  if (latestNotes && notesRound !== undefined) {
+    lines.push(
+      "",
+      `### Verified Codebase Notes (as of Round ${notesRound})`,
+      latestNotes,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function formatFoldedAssistantRound(
+  r: DiscussionRoundRecord,
+  isMostRecent = false,
+): string {
+  const maxFindings = isMostRecent ? 15 : 10;
+  const maxDetailLen = isMostRecent ? 400 : 320;
+  const maxSugLen = isMostRecent ? 260 : 220;
   const lines: string[] = [
     `[Round ${r.round} Summary (${r.model}, status=${r.consensus_status})]`,
     r.assistant_summary,
   ];
   if (r.findings.length > 0) {
     lines.push("", "Key points & proposals:");
-    for (const f of r.findings.slice(0, 10)) {
+    for (const f of r.findings.slice(0, maxFindings)) {
       const loc = formatLocation(f);
-      const detail = cleanCompactLine(f.detail, 180);
+      const detail = cleanCompactLine(f.detail, maxDetailLen);
       const sug =
         f.suggestion && f.suggestion !== f.detail
-          ? ` -> ${cleanCompactLine(f.suggestion, 140)}`
+          ? ` -> ${cleanCompactLine(f.suggestion, maxSugLen)}`
           : "";
       lines.push(`- [${f.severity}] ${loc}${f.title}: ${detail}${sug}`);
     }
@@ -1478,10 +1581,18 @@ function formatFoldedAssistantRound(r: DiscussionRoundRecord): string {
       lines.push(`- [${q.target}] ${q.question}`);
     }
   }
+  if (isMostRecent && r.assistant_markdown && r.assistant_markdown.trim()) {
+    const cappedMd = truncateUtf8Bytes(
+      r.assistant_markdown.trim(),
+      8 * 1024,
+      "\n...[truncated for context budget]",
+    );
+    lines.push("", `Detailed analysis from Round ${r.round}:`, cappedMd);
+  }
   if (r.inspected_files.length > 0) {
     lines.push(
       "",
-      `[Files already inspected in Round ${r.round} (raw tool outputs folded; re-read on demand if needed): ${r.inspected_files.join(", ")}]`,
+      `[Files already inspected in Round ${r.round} (raw tool outputs folded; re-read only if modified or unquoted lines are needed): ${r.inspected_files.join(", ")}]`,
     );
   }
   return lines.join("\n");
@@ -1492,14 +1603,16 @@ function buildFoldedSessionMessages(
   maxRounds: number,
 ): ProviderConversationMessage[] {
   const msgs: ProviderConversationMessage[] = [];
-  for (const r of priorRounds) {
+  for (let i = 0; i < priorRounds.length; i++) {
+    const r = priorRounds[i];
+    const isMostRecent = i === priorRounds.length - 1;
     msgs.push({
       role: "user",
       text: `[Round ${r.round}/${maxRounds} — Partner (AGY)]\n${r.user_message}`,
     });
     msgs.push({
       role: "assistant",
-      text: formatFoldedAssistantRound(r),
+      text: formatFoldedAssistantRound(r, isMostRecent),
     });
   }
   return msgs;
@@ -1628,6 +1741,7 @@ function buildDeepInitialPrompt(
   accessNotice?: string | null,
   prefetchContext?: string | null,
   isGitRepo = true,
+  carryForwardMemory?: string | null,
 ): string {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1661,6 +1775,9 @@ function buildDeepInitialPrompt(
   if (accessNotice) {
     lines.push("", accessNotice);
   }
+  if (carryForwardMemory) {
+    lines.push("", carryForwardMemory);
+  }
   if (prefetchContext) {
     lines.push("", prefetchContext);
   }
@@ -1684,6 +1801,7 @@ async function collectQuickContext(
   maxRounds?: number,
   accessNotice?: string | null,
   isGitRepo = true,
+  carryForwardMemory?: string | null,
 ): Promise<string> {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1704,6 +1822,7 @@ async function collectQuickContext(
   if (req.focus) sections.push(`Focus Areas: ${req.focus}`);
   if (isGitRepo && req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
   if (accessNotice) sections.push("", accessNotice);
+  if (carryForwardMemory) sections.push("", carryForwardMemory);
 
   if (isGitRepo && (reviewType === "code" || req.git_ref)) {
     try {
@@ -1788,6 +1907,7 @@ interface ParsedReview {
   markdownReport: string;
   consensusStatus?: ConsensusStatus;
   openQuestions?: DiscussionQuestion[];
+  codebaseNotes?: string;
 }
 
 function parseStructuredReviewObject(
@@ -1827,6 +1947,19 @@ function parseStructuredReviewObject(
         ? "No blocking bugs or significant risks found."
         : `Review completed with ${findings.length} finding(s).`;
 
+  const rawCodebaseNotes =
+    parsedJson.codebase_notes ??
+    parsedJson.verified_facts ??
+    parsedJson.working_notes;
+  const codebaseNotes =
+    typeof rawCodebaseNotes === "string" && rawCodebaseNotes.trim()
+      ? truncateUtf8Bytes(
+          rawCodebaseNotes.trim(),
+          10 * 1024,
+          "\n...[codebase_notes truncated]",
+        )
+      : undefined;
+
   const markdownReport =
     rawMarkdown || buildFallbackMarkdown(verdict, summary, findings);
 
@@ -1837,6 +1970,7 @@ function parseStructuredReviewObject(
     markdownReport,
     consensusStatus,
     openQuestions,
+    ...(codebaseNotes ? { codebaseNotes } : {}),
   };
 }
 
