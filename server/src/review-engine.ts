@@ -197,6 +197,130 @@ Rules:
   "markdown_report": "Detailed Markdown notes for this round (position, comparison of options, concrete sketch, cited \`file:line\`)."
 }`;
 
+function buildSubmitReviewTool(isSessionMode: boolean): ProviderToolDefinition {
+  const properties: Record<string, unknown> = {
+    verdict: {
+      type: "string",
+      enum: ["lgtm", "approve_with_notes", "changes_requested"],
+      description:
+        "Use 'changes_requested' ONLY with >=1 blocking finding, 'approve_with_notes' with 0 blocking and >=1 risk finding, 'lgtm' otherwise.",
+    },
+    ...(isSessionMode
+      ? {
+          consensus_status: {
+            type: "string",
+            enum: ["open", "needs_reply", "converged"],
+            description:
+              "Current discussion convergence state for this round.",
+          },
+        }
+      : {}),
+    summary: {
+      type: "string",
+      description: "1-2 concise sentences summarizing the outcome.",
+    },
+    ...(isSessionMode
+      ? {
+          open_questions: {
+            type: "array",
+            description:
+              "Open questions for the partner ('technical') or human user ('needs_user'). Empty array when converged.",
+            items: {
+              type: "object",
+              properties: {
+                target: {
+                  type: "string",
+                  enum: ["technical", "needs_user"],
+                },
+                question: { type: "string" },
+              },
+              required: ["target", "question"],
+            },
+          },
+        }
+      : {}),
+    findings: {
+      type: "array",
+      description: "Structured findings, risks, or design recommendations.",
+      items: {
+        type: "object",
+        properties: {
+          severity: {
+            type: "string",
+            enum: ["blocking", "risk", "suggestion"],
+          },
+          title: {
+            type: "string",
+            description:
+              "Short title (prefix with '[Defensive] ' for defensive hardening suggestions).",
+          },
+          file: {
+            type: "string",
+            description: "Repo-relative file path.",
+          },
+          line: {
+            type: "string",
+            description: "Line number like '42' or range like '42-58'.",
+          },
+          detail: {
+            type: "string",
+            description:
+              "Evidence-backed explanation, trigger, or rationale (never empty).",
+          },
+          suggestion: {
+            type: "string",
+            description: "Concrete fix or actionable recommendation.",
+          },
+        },
+        required: ["severity", "title", "detail"],
+      },
+    },
+    markdown_report: {
+      type: "string",
+      description:
+        "Complete detailed Markdown report citing exact relative/path:line.",
+    },
+  };
+
+  return {
+    name: "submit_review",
+    description:
+      "Call this tool ONCE when you have finished inspecting the repository to submit your final structured result. Prefer calling submit_review over printing raw JSON text.",
+    parameters: {
+      type: "object",
+      properties,
+      required: isSessionMode
+        ? [
+            "verdict",
+            "consensus_status",
+            "summary",
+            "open_questions",
+            "findings",
+            "markdown_report",
+          ]
+        : ["verdict", "summary", "findings", "markdown_report"],
+    },
+  };
+}
+
+function isValidSubmittedReviewPayload(
+  args: Record<string, unknown>,
+): boolean {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+  const keys = Object.keys(args);
+  if (keys.length === 0) return false;
+  if (keys.length === 1 && keys[0] === "_raw") return false;
+  const hasSummary =
+    typeof args.summary === "string" && args.summary.trim().length > 0;
+  const hasMarkdown =
+    typeof args.markdown_report === "string" &&
+    args.markdown_report.trim().length > 0;
+  const hasFindings = Array.isArray(args.findings) && args.findings.length > 0;
+  const hasVerdict =
+    typeof args.verdict === "string" && args.verdict.trim().length > 0;
+  return hasSummary || hasMarkdown || hasFindings || hasVerdict;
+}
+
 function buildSystemPrompt(
   reviewType: ReviewType,
   mode: ReviewMode,
@@ -222,8 +346,8 @@ All relevant repository excerpts and context are provided in the user prompt. Pe
   }
 
   const toolList = isGitRepo
-    ? "git_diff, read_files, read_file, grep_search, list_files"
-    : "read_files, read_file, grep_search, list_files";
+    ? "git_diff, read_files, read_file, grep_search, list_files, and submit_review (call ONCE at the end to submit your final structured result)"
+    : "read_files, read_file, grep_search, list_files, and submit_review (call ONCE at the end to submit your final structured result)";
   const nonGitNotice = isGitRepo
     ? ""
     : "\nNote: This directory is NOT a Git repository. Do NOT use git or git_diff; inspect files directly with read_files, read_file, grep_search, and list_files.";
@@ -244,7 +368,7 @@ ${startHint}
 - **Use batch tools aggressively**: prefer \`read_files\` to inspect 2–10 files or multiple line ranges of a large file in ONE call (up to 800 lines per item), and prefer \`grep_search(queries=[...], context_lines=2)\` to run multiple searches/symbol outlines at once with surrounding context lines instead of issuing follow-up reads.
 - **Batch independent tool calls in parallel within a single turn** whenever combining different tool types (e.g., \`read_files\` + \`grep_search\`).
 ${prefetchHint}
-- Never repeat the exact same tool call with identical arguments. Once you have enough evidence, stop calling tools immediately and output ONLY the final JSON object.`;
+- Never repeat the exact same tool call with identical arguments. Once you have enough evidence, call \`submit_review\` immediately with your complete structured result (preferred), or output ONLY the final JSON object.`;
 }
 
 export async function runCrossReview(
@@ -339,12 +463,18 @@ export async function runCrossReview(
     total_tokens: 0,
   };
   let hasUsage = false;
+  let hasCachedUsage = false;
 
   const accumulateUsage = (u?: ReviewUsage) => {
     if (!u) return;
     hasUsage = true;
     totalUsage.input_tokens =
       (totalUsage.input_tokens ?? 0) + (u.input_tokens ?? 0);
+    if (u.cached_input_tokens !== undefined) {
+      hasCachedUsage = true;
+      totalUsage.cached_input_tokens =
+        (totalUsage.cached_input_tokens ?? 0) + u.cached_input_tokens;
+    }
     totalUsage.output_tokens =
       (totalUsage.output_tokens ?? 0) + (u.output_tokens ?? 0);
     totalUsage.total_tokens =
@@ -352,6 +482,17 @@ export async function runCrossReview(
       (u.total_tokens ?? (u.input_tokens ?? 0) + (u.output_tokens ?? 0));
   };
 
+  const getFinalUsage = (): ReviewUsage | undefined => {
+    if (!hasUsage) return undefined;
+    return hasCachedUsage ? totalUsage : {
+      input_tokens: totalUsage.input_tokens,
+      output_tokens: totalUsage.output_tokens,
+      total_tokens: totalUsage.total_tokens,
+    };
+  };
+
+  const submitTool = buildSubmitReviewTool(isSessionMode);
+  let submittedPayload: Record<string, unknown> | null = null;
   let finalRawText = "";
   let finalStopReason: string | undefined;
   let turns = 0;
@@ -515,9 +656,12 @@ export async function runCrossReview(
       else signal.addEventListener("abort", onUserAbort, { once: true });
     }
 
-    const activeTools = isGitRepo
-      ? REPO_TOOL_DEFINITIONS
-      : REPO_TOOL_DEFINITIONS.filter((t) => t.name !== "git_diff");
+    const activeTools = [
+      ...(isGitRepo
+        ? REPO_TOOL_DEFINITIONS
+        : REPO_TOOL_DEFINITIONS.filter((t) => t.name !== "git_diff")),
+      submitTool,
+    ];
     const prefetchContext =
       !isSessionMode || currentRound === 1
         ? await collectDeepPrefetchContext(
@@ -654,6 +798,43 @@ export async function runCrossReview(
           break;
         }
 
+        const validSubmitCall = resp.toolCalls.find(
+          (tc) =>
+            tc.name === "submit_review" &&
+            isValidSubmittedReviewPayload(tc.arguments),
+        );
+        if (validSubmitCall) {
+          const findingsCount = Array.isArray(validSubmitCall.arguments.findings)
+            ? validSubmitCall.arguments.findings.length
+            : 0;
+          toolTrace.push({
+            turn,
+            tool: "submit_review",
+            args: {
+              verdict: validSubmitCall.arguments.verdict,
+              findings_count: findingsCount,
+            },
+            ok: true,
+            bytes: Buffer.byteLength(
+              JSON.stringify(validSubmitCall.arguments),
+              "utf8",
+            ),
+            duration_ms: 0,
+          });
+          emit({
+            step: turn,
+            max_steps: reportedMaxSteps,
+            trace_entry: {
+              turn,
+              tool: "submit_review",
+              arg_summary: "已提交结构化结论",
+              ok: true,
+            },
+          });
+          submittedPayload = validSubmitCall.arguments;
+          break;
+        }
+
         messages.push({
           role: "assistant",
           text: resp.text,
@@ -671,6 +852,16 @@ export async function runCrossReview(
 
         for (let i = 0; i < resp.toolCalls.length; i++) {
           const tc = resp.toolCalls[i];
+          if (tc.name === "submit_review") {
+            toolResults[i] = {
+              callId: tc.id,
+              name: tc.name,
+              output:
+                "Invalid or empty submit_review arguments. Call submit_review again with valid JSON fields (verdict, summary, findings, markdown_report).",
+              isError: true,
+            };
+            continue;
+          }
           const sig = canonicalToolSignature(tc.name, tc.arguments);
           const prevCount = callSignatureCounts.get(sig) ?? 0;
           const nextCount = prevCount + 1;
@@ -793,7 +984,7 @@ export async function runCrossReview(
       if (signal) signal.removeEventListener("abort", onUserAbort);
     }
 
-    // Dedicated final synthesis turn (tools disabled, bounded window) so reaching budget NEVER truncates the report!
+    // Dedicated final synthesis turn (only submit_review allowed, bounded window) so reaching budget NEVER truncates the report!
     if (needsSynthesisTurn) {
       checkAborted();
       turns += 1;
@@ -804,12 +995,12 @@ export async function runCrossReview(
       });
       const synthesisInstruction =
         isSessionMode
-          ? `Exploration phase has ended for Round ${currentRound}/${maxRounds}. Do NOT request any more tools. Output ONLY the required final JSON object with \`consensus_status\`, \`open_questions\` (empty if converged or final round), non-empty \`detail\` and \`suggestion\`, and exact \`file\`/\`line\`.`
+          ? `Exploration phase has ended for Round ${currentRound}/${maxRounds}. Do NOT request any more exploration tools. Call \`submit_review\` (preferred) or output ONLY the required final JSON object with \`consensus_status\`, \`open_questions\` (empty if converged or final round), non-empty \`detail\` and \`suggestion\`, and exact \`file\`/\`line\`.`
           : reviewType === "advice"
-            ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your prioritized, actionable recommendations right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line` (or `\"start-end\"` range), non-empty `detail` (rationale), and concrete `suggestion` on every item."
+            ? "Exploration phase has ended. Do NOT request any more exploration tools. Based on all code and files you have inspected, call `submit_review` (preferred) or output ONLY the required final JSON object with prioritized, actionable recommendations. Include exact repo-relative `file` and `line` (or `\"start-end\"` range), non-empty `detail` (rationale), and concrete `suggestion` on every item."
             : reviewType === "plan"
-              ? "Exploration phase has ended. Do NOT request any more tools. Based on all code and files you have inspected, synthesize your plan review right now and output ONLY the required final JSON object. Include exact repo-relative `file` and `line`, non-empty `detail`, and concrete `suggestion` for design improvements."
-              : "Exploration phase has ended. Do NOT request any more tools. Based on all code and diffs you have already inspected, synthesize your verified findings right now and output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.";
+              ? "Exploration phase has ended. Do NOT request any more exploration tools. Based on all code and files you have inspected, call `submit_review` (preferred) or output ONLY the required final JSON object. Include exact repo-relative `file` and `line`, non-empty `detail`, and concrete `suggestion` for design improvements."
+              : "Exploration phase has ended. Do NOT request any more exploration tools. Based on all code and diffs you have already inspected, call `submit_review` (preferred) or output ONLY the required final JSON object. Remember: include exact repo-relative `file` and `line` (or `\"start-end\"` range) on every finding, and keep defensive/hardening/completeness items strictly in `\"suggestion\"` (prefixed `[Defensive] `) — never inflate them into `\"blocking\"` or `\"risk\"`.";
       messages.push({
         role: "user",
         text: synthesisInstruction,
@@ -830,15 +1021,34 @@ export async function runCrossReview(
           step: turns,
           maxSteps: reportedMaxSteps,
           messages,
-          tools: undefined,
+          tools: [submitTool],
           signal: synthController.signal,
           retryPrefix: "汇总阶段",
           retryingLabel: "正在汇总最终审查结论",
         });
         checkAborted();
         accumulateUsage(finalResp.usage);
-        finalRawText = finalResp.text;
-        finalStopReason = finalResp.stopReason;
+        if (isIncompleteStopReason(finalResp.stopReason)) {
+          if (finalResp.toolCalls && finalResp.toolCalls.length > 0) {
+            throw new Error(
+              `最终汇总阶段调用 submit_review 时输出被截断（stop_reason=${finalResp.stopReason}），请调高「单次最大输出 tokens」后重试。`,
+            );
+          }
+          finalRawText = finalResp.text;
+          finalStopReason = finalResp.stopReason;
+        } else {
+          const synthSubmit = finalResp.toolCalls?.find(
+            (tc) =>
+              tc.name === "submit_review" &&
+              isValidSubmittedReviewPayload(tc.arguments),
+          );
+          if (synthSubmit) {
+            submittedPayload = synthSubmit.arguments;
+          } else {
+            finalRawText = finalResp.text;
+            finalStopReason = finalResp.stopReason;
+          }
+        }
       } catch (err) {
         if (!signal?.aborted && isAbortError(err)) {
           throw new Error(
@@ -854,8 +1064,77 @@ export async function runCrossReview(
   }
 
   checkAborted();
-  validateFinalProviderOutput(finalRawText, finalStopReason);
-  const parsed = parseReviewResponse(finalRawText, reviewType);
+  let parsed: ParsedReview;
+  if (submittedPayload) {
+    parsed = parseStructuredReviewObject(submittedPayload, reviewType);
+  } else {
+    validateFinalProviderOutput(finalRawText, finalStopReason);
+    parsed = parseReviewResponse(finalRawText, reviewType);
+  }
+
+  // Schema contract guard: auto-run ONE lightweight formatting repair turn if output drifted from contract
+  if (!submittedPayload && needsSchemaRepair(finalRawText, parsed, isSessionMode)) {
+    checkAborted();
+    emit({
+      step: turns + 1,
+      max_steps: req.mode === "quick" ? 1 : resolveEffectiveBudget(activeProfile).max_turns,
+      current_action: "检测到输出格式偏离契约，正在自动整理为标准结构化报告…",
+    });
+    const repairController = new AbortController();
+    const onRepairAbort = () => repairController.abort();
+    if (signal) {
+      if (signal.aborted) repairController.abort();
+      else signal.addEventListener("abort", onRepairAbort, { once: true });
+    }
+    const repairTimeoutMs = Math.min(90_000, activeProfile.timeout_ms ?? 120_000);
+    const repairTimer = setTimeout(() => repairController.abort(), repairTimeoutMs);
+    try {
+      const MAX_REPAIR_BYTES = 80 * 1024;
+      const rawBuf = Buffer.from(finalRawText, "utf8");
+      const boundedRaw =
+        rawBuf.byteLength > MAX_REPAIR_BYTES
+          ? `${rawBuf.subarray(0, MAX_REPAIR_BYTES).toString("utf8")}\n...[truncated]`
+          : finalRawText;
+      const repairPrompt = `Your previous response did not match the required output schema (for example, custom JSON keys or a leading wrapper object). Do NOT discard, soften, or omit any finding or question. Convert the draft below into the exact required schema by calling \`submit_review\` (preferred) or outputting ONLY a single valid JSON object.
+
+Preserve:
+- every finding/issue with its exact repo-relative \`file\`, \`line\` (or range), substantive \`detail\`, and concrete \`suggestion\`;
+${isSessionMode ? "- `consensus_status` ('open' | 'needs_reply' | 'converged') and every open question in `open_questions` with target 'technical' or 'needs_user';\n" : ""}- a concise 1-2 sentence \`summary\` (never raw JSON) and complete \`markdown_report\`.
+
+Draft output to convert:
+${boundedRaw}`;
+      const repairResp = await invokeTurn({
+        step: turns + 1,
+        maxSteps: req.mode === "quick" ? 1 : resolveEffectiveBudget(activeProfile).max_turns,
+        messages: [{ role: "user", text: repairPrompt }],
+        tools: [submitTool],
+        signal: repairController.signal,
+        retryPrefix: "格式纠偏",
+        retryingLabel: "正在整理结构化报告",
+      });
+      checkAborted();
+      accumulateUsage(repairResp.usage);
+      turns += 1;
+      if (!isIncompleteStopReason(repairResp.stopReason)) {
+        const repairSubmit = repairResp.toolCalls?.find(
+          (tc) =>
+            tc.name === "submit_review" &&
+            isValidSubmittedReviewPayload(tc.arguments),
+        );
+        if (repairSubmit) {
+          parsed = parseStructuredReviewObject(repairSubmit.arguments, reviewType);
+        } else if (extractBalancedReviewJson(repairResp.text)) {
+          parsed = parseReviewResponse(repairResp.text, reviewType);
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Best-effort repair only: preserve original parsed output if repair fails
+    } finally {
+      clearTimeout(repairTimer);
+      if (signal) signal.removeEventListener("abort", onRepairAbort);
+    }
+  }
   const blockingCount = parsed.findings.filter(
     (f) => f.severity === "blocking",
   ).length;
@@ -872,9 +1151,8 @@ export async function runCrossReview(
   let allRounds: DiscussionRoundRecord[] | undefined;
   let cumulativeTurns = turns;
   let cumulativeDurationMs = durationMs;
-  let cumulativeUsage: ReviewUsage | undefined = hasUsage
-    ? totalUsage
-    : undefined;
+  const finalUsage = getFinalUsage();
+  let cumulativeUsage: ReviewUsage | undefined = finalUsage;
   let mergedTrace: ToolTraceEntry[] = toolTrace;
 
   if (isSessionMode && currentRound !== undefined && maxRounds !== undefined) {
@@ -901,12 +1179,12 @@ export async function runCrossReview(
       inspected_files: extractInspectedFiles(toolTrace),
       turns,
       duration_ms: durationMs,
-      usage: hasUsage ? totalUsage : undefined,
+      usage: finalUsage,
     };
     allRounds = [...priorRounds, thisRound];
     cumulativeTurns = (existingSession?.turns ?? 0) + turns;
     cumulativeDurationMs = (existingSession?.duration_ms ?? 0) + durationMs;
-    cumulativeUsage = mergeUsage(existingSession?.usage, hasUsage ? totalUsage : undefined);
+    cumulativeUsage = mergeUsage(existingSession?.usage, finalUsage);
     mergedTrace = [...(existingSession?.tool_trace ?? []), ...toolTrace].slice(-120);
   }
 
@@ -1026,6 +1304,9 @@ function describeToolAction(
     if (args.stat_only) return "正在检查 git diff 变更概览";
     return "正在检查 git diff";
   }
+  if (tool === "submit_review") {
+    return "正在提交最终结构化结论";
+  }
   if (tool === "list_files") {
     const sub = String(args.subpath || "").trim();
     return sub ? `正在浏览目录 ${sub}` : "正在浏览仓库文件结构";
@@ -1075,6 +1356,9 @@ function summarizeToolTrace(
     if (args.git_ref) flags.push(String(args.git_ref));
     if (args.file_path) flags.push(String(args.file_path));
     return flags.join(" ") || "working tree";
+  }
+  if (tool === "submit_review") {
+    return "已提交结构化结论";
   }
   if (tool === "list_files") {
     const sub = String(args.subpath || ".");
@@ -1155,8 +1439,17 @@ function mergeUsage(
   b?: ReviewUsage,
 ): ReviewUsage | undefined {
   if (!a && !b) return undefined;
+  const hasCached =
+    a?.cached_input_tokens !== undefined ||
+    b?.cached_input_tokens !== undefined;
   return {
     input_tokens: (a?.input_tokens ?? 0) + (b?.input_tokens ?? 0),
+    ...(hasCached
+      ? {
+          cached_input_tokens:
+            (a?.cached_input_tokens ?? 0) + (b?.cached_input_tokens ?? 0),
+        }
+      : {}),
     output_tokens: (a?.output_tokens ?? 0) + (b?.output_tokens ?? 0),
     total_tokens: (a?.total_tokens ?? 0) + (b?.total_tokens ?? 0),
   };
@@ -1497,58 +1790,65 @@ interface ParsedReview {
   openQuestions?: DiscussionQuestion[];
 }
 
-export function parseReviewResponse(
-  rawText: string,
+function parseStructuredReviewObject(
+  parsedJson: Record<string, unknown>,
   reviewType: ReviewType = "code",
 ): ParsedReview {
   const defaultSev: FindingSeverity =
     reviewType === "advice" || reviewType === "discuss" ? "suggestion" : "risk";
+  let findings = extractFindingsFromJson(parsedJson, defaultSev);
+  const rawVerdictStr = String(parsedJson.verdict || "").toLowerCase().trim();
+  const rawMarkdown =
+    typeof parsedJson.markdown_report === "string" &&
+    parsedJson.markdown_report.trim()
+      ? parsedJson.markdown_report.trim()
+      : "";
+  // If model omitted/emptied `findings` in JSON while placing structured findings inside `markdown_report`, recover them.
+  if (
+    findings.length === 0 &&
+    rawMarkdown &&
+    rawVerdictStr !== "lgtm" &&
+    rawVerdictStr !== "approve" &&
+    rawVerdictStr !== "pass"
+  ) {
+    findings = parseMarkdownFindings(rawMarkdown);
+  }
+  const verdict = normalizeVerdict(parsedJson.verdict, findings);
+  const consensusStatus = normalizeConsensusStatus(
+    parsedJson.consensus_status ?? parsedJson.status,
+  );
+  const openQuestions = normalizeOpenQuestions(
+    parsedJson.open_questions ?? parsedJson.questions,
+  );
+  const summary =
+    typeof parsedJson.summary === "string" && parsedJson.summary.trim()
+      ? parsedJson.summary.trim()
+      : verdict === "lgtm"
+        ? "No blocking bugs or significant risks found."
+        : `Review completed with ${findings.length} finding(s).`;
+
+  const markdownReport =
+    rawMarkdown || buildFallbackMarkdown(verdict, summary, findings);
+
+  return {
+    verdict,
+    summary,
+    findings,
+    markdownReport,
+    consensusStatus,
+    openQuestions,
+  };
+}
+
+export function parseReviewResponse(
+  rawText: string,
+  reviewType: ReviewType = "code",
+): ParsedReview {
   const trimmed = (rawText || "").trim();
   const parsedJson = extractBalancedReviewJson(trimmed);
 
   if (parsedJson) {
-    let findings = extractFindingsFromJson(parsedJson, defaultSev);
-    const rawVerdictStr = String(parsedJson.verdict || "").toLowerCase().trim();
-    const rawMarkdown =
-      typeof parsedJson.markdown_report === "string" &&
-      parsedJson.markdown_report.trim()
-        ? parsedJson.markdown_report.trim()
-        : "";
-    // If model omitted/emptied `findings` in JSON while placing structured findings inside `markdown_report`, recover them.
-    if (
-      findings.length === 0 &&
-      rawMarkdown &&
-      rawVerdictStr !== "lgtm" &&
-      rawVerdictStr !== "approve" &&
-      rawVerdictStr !== "pass"
-    ) {
-      findings = parseMarkdownFindings(rawMarkdown);
-    }
-    const verdict = normalizeVerdict(parsedJson.verdict, findings);
-    const consensusStatus = normalizeConsensusStatus(
-      parsedJson.consensus_status ?? parsedJson.status,
-    );
-    const openQuestions = normalizeOpenQuestions(
-      parsedJson.open_questions ?? parsedJson.questions,
-    );
-    const summary =
-      typeof parsedJson.summary === "string" && parsedJson.summary.trim()
-        ? parsedJson.summary.trim()
-        : verdict === "lgtm"
-          ? "No blocking bugs or significant risks found."
-          : `Review completed with ${findings.length} finding(s).`;
-
-    const markdownReport =
-      rawMarkdown || buildFallbackMarkdown(verdict, summary, findings);
-
-    return {
-      verdict,
-      summary,
-      findings,
-      markdownReport,
-      consensusStatus,
-      openQuestions,
-    };
+    return parseStructuredReviewObject(parsedJson, reviewType);
   }
 
   // Fallback: model replied in Markdown prose instead of JSON.
@@ -1590,24 +1890,72 @@ export function parseReviewResponse(
   };
 }
 
+function isContractReviewObject(rec: Record<string, unknown>): boolean {
+  return (
+    "verdict" in rec ||
+    "findings" in rec ||
+    "blocking" in rec ||
+    "blocking_bugs" in rec ||
+    "recommendations" in rec ||
+    ("consensus_status" in rec && "summary" in rec)
+  );
+}
+
+function looksLikeDriftedJsonResponse(rawText: string): boolean {
+  let trimmed = (rawText || "").trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)(?:```)?$/i.exec(trimmed);
+  if (fenceMatch) {
+    trimmed = fenceMatch[1].trim();
+  }
+  return trimmed.startsWith("{");
+}
+
+function needsSchemaRepair(
+  rawText: string,
+  parsed: ParsedReview,
+  isSessionMode: boolean,
+): boolean {
+  if (extractBalancedReviewJson(rawText) !== null) return false;
+  if (looksLikeDriftedJsonResponse(rawText)) return true;
+  if (
+    isSessionMode &&
+    parsed.findings.length === 0 &&
+    (parsed.openQuestions?.length ?? 0) === 0 &&
+    rawText.trim().length > 400 &&
+    parsed.verdict !== "lgtm"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Brace-balanced JSON extractor that safely ignores `{}` and triple-backticks inside JSON strings.
+ * Brace-balanced JSON extractor that safely ignores `{}` and triple-backticks inside JSON strings,
+ * and scans past leading wrapper objects (e.g. `{"progress":"..."}`).
  */
 function extractBalancedReviewJson(
   text: string,
 ): Record<string, unknown> | null {
   if (!text) return null;
 
-  // Try starting positions: first right after ```json fence, then any top-level `{`
   const candidates: number[] = [];
   const fenceRe = /```(?:json)?\s*\{/gi;
   let m: RegExpExecArray | null;
   while ((m = fenceRe.exec(text)) !== null) {
     candidates.push(m.index + m[0].length - 1);
   }
-  const firstBrace = text.indexOf("{");
-  if (firstBrace >= 0 && !candidates.includes(firstBrace)) {
-    candidates.push(firstBrace);
+
+  // Scan ALL top-level `{ ... }` objects so leading progress wrappers do not hide the review JSON
+  let scanIdx = 0;
+  while (scanIdx < text.length) {
+    const openIdx = text.indexOf("{", scanIdx);
+    if (openIdx < 0) break;
+    if (!candidates.includes(openIdx)) {
+      candidates.push(openIdx);
+    }
+    const endIdx = findMatchingBrace(text, openIdx);
+    if (endIdx < 0) break;
+    scanIdx = endIdx + 1;
   }
 
   for (const startIdx of candidates) {
@@ -1618,12 +1966,7 @@ function extractBalancedReviewJson(
       const obj = JSON.parse(slice);
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {
         const rec = obj as Record<string, unknown>;
-        if (
-          "verdict" in rec ||
-          "findings" in rec ||
-          "blocking" in rec ||
-          "blocking_bugs" in rec
-        ) {
+        if (isContractReviewObject(rec)) {
           return rec;
         }
       }

@@ -250,6 +250,7 @@ export function parseAnthropicSse(sseText: string): ProviderTurnResponse {
   >();
 
   let inputTokens: number | undefined;
+  let cachedInputTokens: number | undefined;
   let outputTokens: number | undefined;
   let stopReason: string | undefined;
   let sawMessageStop = false;
@@ -278,6 +279,8 @@ export function parseAnthropicSse(sseText: string): ProviderTurnResponse {
       const u = msg?.usage as Record<string, unknown> | undefined;
       if (u) {
         inputTokens = toNumber(u.input_tokens) ?? inputTokens;
+        cachedInputTokens =
+          toNumber(u.cache_read_input_tokens) ?? cachedInputTokens;
         outputTokens = toNumber(u.output_tokens) ?? outputTokens;
       }
     } else if (evtType === "content_block_start") {
@@ -330,6 +333,8 @@ export function parseAnthropicSse(sseText: string): ProviderTurnResponse {
       }
       const u = evt.usage as Record<string, unknown> | undefined;
       if (u) {
+        cachedInputTokens =
+          toNumber(u.cache_read_input_tokens) ?? cachedInputTokens;
         outputTokens = toNumber(u.output_tokens) ?? outputTokens;
       }
     }
@@ -368,9 +373,14 @@ export function parseAnthropicSse(sseText: string): ProviderTurnResponse {
   }
 
   const usage: ReviewUsage | undefined =
-    inputTokens !== undefined || outputTokens !== undefined
+    inputTokens !== undefined ||
+    cachedInputTokens !== undefined ||
+    outputTokens !== undefined
       ? {
           input_tokens: inputTokens,
+          ...(cachedInputTokens !== undefined
+            ? { cached_input_tokens: cachedInputTokens }
+            : {}),
           output_tokens: outputTokens,
           total_tokens:
             inputTokens !== undefined && outputTokens !== undefined
@@ -412,10 +422,14 @@ function parseAnthropicJson(
 
   const usageObj = parsed.usage as Record<string, unknown> | undefined;
   const inputTokens = toNumber(usageObj?.input_tokens);
+  const cachedInputTokens = toNumber(usageObj?.cache_read_input_tokens);
   const outputTokens = toNumber(usageObj?.output_tokens);
   const usage: ReviewUsage | undefined = usageObj
     ? {
         input_tokens: inputTokens,
+        ...(cachedInputTokens !== undefined
+          ? { cached_input_tokens: cachedInputTokens }
+          : {}),
         output_tokens: outputTokens,
         total_tokens:
           inputTokens !== undefined && outputTokens !== undefined

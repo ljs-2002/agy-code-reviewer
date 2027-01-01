@@ -380,9 +380,18 @@ function parseResponsesObject(
   }
 
   const usageObj = body.usage as Record<string, unknown> | undefined;
+  const cachedTokens = usageObj
+    ? (toNumber(
+        (usageObj.input_tokens_details as Record<string, unknown> | undefined)
+          ?.cached_tokens,
+      ) ?? toNumber(usageObj.cached_tokens))
+    : undefined;
   const usage: ReviewUsage | undefined = usageObj
     ? {
         input_tokens: toNumber(usageObj.input_tokens),
+        ...(cachedTokens !== undefined
+          ? { cached_input_tokens: cachedTokens }
+          : {}),
         output_tokens: toNumber(usageObj.output_tokens),
         total_tokens: toNumber(usageObj.total_tokens),
       }

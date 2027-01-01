@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.7.0-10b981?style=flat-square" alt="Version 1.7.0" />
+    <img src="https://img.shields.io/badge/version-1.7.1-10b981?style=flat-square" alt="Version 1.7.1" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -40,7 +40,7 @@ Instead of pasting huge diffs into your main conversation, AGY passes only a lig
   - `advice`: Open-ended optimization, algorithm, or refactoring recommendations with concrete `[file:line]` proposals expanded directly in chat.
   - `discuss` *(+ universal `session_id` follow-up)*: Turn-based **multi-round two-way discussion** between AGY and the external model (configurable round cap, default 6 rounds, explicit countdown on both sides, folded cross-round tool memory, `[Technical]` vs `[Needs User Decision]` open questions, single evolving `.md` transcript, and a threaded **Discussion Timeline** tab in UI). You can also continue *any* prior `code`/`plan`/`advice` review into a debate via `session_id`.
 - **Deep & Quick Review Modes**:
-  - `deep` *(default)*: Multi-turn read-only Mini-Agent inside the MCP server equipped with 5 repo-sandboxed tools (`git_diff`, `read_files`, `read_file`, `grep_search`, `list_files`). Features batch file/range reads (`read_files`, up to 10 items / 96 KB, 800 lines per single read), multi-query `grep_search` with `context_lines`, Turn 1 local prefetch (diff + layout/target files), automatic non-Git workspace detection (omits `git_diff` and guides direct file inspection), parallel tool dispatch, provider prompt caching (`prompt_cache_key` / `cache_control` with automatic 400 fallback), `parallel_tool_calls: true`, duplicate-call loop guard, and a dedicated final synthesis turn.
+  - `deep` *(default)*: Multi-turn read-only Mini-Agent inside the MCP server equipped with 5 repo-sandboxed tools (`git_diff`, `read_files`, `read_file`, `grep_search`, `list_files`) plus a strict `submit_review` final-submission tool. Features batch file/range reads (`read_files`, up to 10 items / 96 KB, 800 lines per single read), multi-query `grep_search` with `context_lines`, Turn 1 local prefetch (diff + layout/target files), automatic non-Git workspace detection (omits `git_diff` and guides direct file inspection), parallel tool dispatch, provider prompt caching (`prompt_cache_key` / `cache_control` with automatic 400 fallback + `cached_input_tokens` telemetry), `parallel_tool_calls: true`, automatic 1-turn schema repair fallback on drifted outputs, duplicate-call loop guard, and a dedicated final synthesis turn.
   - `quick`: Single-turn fast review over the local diff and target files.
 - **File Access Control (`allowed_paths` / `denied_paths`)**: Enforce hard allowlist/denylist rules (relative files, dirs, or globs like `src/**`, `secrets/`, `*.csv`) in **both** Profile Settings and per-call `cross_review` arguments. Deny overrides allow; per-call allowlists intersect with profile allowlists (least privilege) across `read_file`, `grep_search`, `list_files`, and `git_diff` (including `--stat` and `status --short`).
 - **Flexible Exploration Budgets**: 5 per-profile presets — **Light** (10 turns / 3m), **Standard** (25 turns / 6m), **Deep** (50 turns / 12m), **Unlimited** (unlimited turns / 20m), and **Custom**.
@@ -98,7 +98,7 @@ flowchart LR
 
 ### Option 1: Install from Release Zip *(Recommended, Zero Build)*
 
-1. Download `code-reviewer-v1.7.0.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
+1. Download `code-reviewer-v1.7.1.zip` from [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases).
 2. Extract the `code-reviewer/` folder into Antigravity's global plugins directory:
    - **Windows**: `C:\Users\<YourName>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**: `~/.gemini/config/plugins/code-reviewer/`
@@ -159,11 +159,11 @@ By design (`rules/AGENTS.md`), **`agy-code-reviewer` never triggers automaticall
 npm run typecheck   # TypeScript check for server & UI
 npm run dev:ui      # Launch standalone UI preview with built-in mock backend
 npm run build       # Build dist/server.cjs + dist/ui.html and sync to local AGY plugins
-npm test            # Run full async MCP E2E & security regression suite (12 suites)
+npm test            # Run full async MCP E2E & security regression suite (13 suites)
 npm run pack        # Build, sync, and create release/code-reviewer-v<version>.zip
 ```
 
-Tagging a release (`git tag v1.7.0 && git push origin v1.7.0`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
+Tagging a release (`git tag v1.7.1 && git push origin v1.7.1`) triggers `.github/workflows/release.yml` to typecheck, build, test, checksum, and publish the ready-to-install zip automatically.
 
 See [UI_CONTRACT.md](UI_CONTRACT.md) for the MCP tool & UI bridge contract.
 

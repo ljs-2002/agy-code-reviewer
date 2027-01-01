@@ -249,8 +249,12 @@ export function parseOpenAiChatSse(sseText: string): ProviderTurnResponse {
 
     if (chunk.usage && typeof chunk.usage === "object") {
       const u = chunk.usage as Record<string, unknown>;
+      const cachedTokens = extractOpenAiChatCachedTokens(u);
       usage = {
         input_tokens: toNumber(u.prompt_tokens),
+        ...(cachedTokens !== undefined
+          ? { cached_input_tokens: cachedTokens }
+          : {}),
         output_tokens: toNumber(u.completion_tokens),
         total_tokens: toNumber(u.total_tokens),
       };
@@ -352,9 +356,15 @@ function parseOpenAiChatJson(
   });
 
   const usageObj = parsed.usage as Record<string, unknown> | undefined;
+  const cachedTokens = usageObj
+    ? extractOpenAiChatCachedTokens(usageObj)
+    : undefined;
   const usage: ReviewUsage | undefined = usageObj
     ? {
         input_tokens: toNumber(usageObj.prompt_tokens),
+        ...(cachedTokens !== undefined
+          ? { cached_input_tokens: cachedTokens }
+          : {}),
         output_tokens: toNumber(usageObj.completion_tokens),
         total_tokens: toNumber(usageObj.total_tokens),
       }
@@ -393,6 +403,19 @@ function extractTextContent(content: unknown): string {
       .join("\n");
   }
   return "";
+}
+
+function extractOpenAiChatCachedTokens(
+  u: Record<string, unknown>,
+): number | undefined {
+  const details = u.prompt_tokens_details as
+    | Record<string, unknown>
+    | undefined;
+  return (
+    toNumber(details?.cached_tokens) ??
+    toNumber(u.prompt_cache_hit_tokens) ??
+    toNumber(u.cached_tokens)
+  );
 }
 
 function toNumber(v: unknown): number | undefined {

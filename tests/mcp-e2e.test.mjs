@@ -2726,3 +2726,232 @@ test("Non-Git Workspace Detection: omits git_diff, skips git prefetch, and instr
     fs.rmSync(plainDir, { recursive: true, force: true });
   }
 });
+
+test("Structured Output Reliability & Cache Telemetry: submit_review tool, leading progress JSON skip, drifted-schema auto-repair, and cached_input_tokens", async () => {
+  const capturedBodies = [];
+  let reqNum = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        capturedBodies.push(body);
+        reqNum++;
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+        // Call 1 (Case 1 Turn 1): read_file with cached_tokens=750
+        if (reqNum === 1) {
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "tc_s1_read",
+                  type: "function",
+                  function: { name: "read_file", arguments: JSON.stringify({ file_path: "src/calc.js" }) },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+            usage: { prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050, prompt_tokens_details: { cached_tokens: 750 } },
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Call 2 (Case 1 Turn 2): submit_review with cached_tokens=750
+        if (reqNum === 2) {
+          const submitArgs = {
+            verdict: "approve_with_notes",
+            consensus_status: "needs_reply",
+            summary: "Submitted cleanly via submit_review tool.",
+            open_questions: [{ target: "technical", question: "Confirm divide(a, 0) behavior?" }],
+            findings: [{
+              severity: "risk",
+              title: "Division edge case",
+              file: "src/calc.js",
+              line: "4-6",
+              detail: "Zero denominator needs explicit handling.",
+              suggestion: "Check b === 0 before dividing.",
+            }],
+            markdown_report: "# Discussion Round 1\n\nSubmitted via `submit_review`.",
+          };
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "tc_s1_submit",
+                  type: "function",
+                  function: { name: "submit_review", arguments: JSON.stringify(submitArgs) },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+            usage: { prompt_tokens: 1000, completion_tokens: 150, total_tokens: 1150, prompt_tokens_details: { cached_tokens: 750 } },
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Call 3 (Case 2 quick): leading {"progress":...} wrapper followed by valid review JSON
+        if (reqNum === 3) {
+          const content = `${JSON.stringify({ progress: "done" })}\n${JSON.stringify({
+            verdict: "lgtm",
+            summary: "Clean after progress wrapper.",
+            findings: [],
+            markdown_report: "# LGTM\n\nClean.",
+          })}`;
+          res.write(`data: ${JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Call 4 (Case 3 quick discuss): drifted custom-key JSON (no verdict/findings/summary)
+        if (reqNum === 4) {
+          const content = `${JSON.stringify({ progress: "working" })}\n${JSON.stringify({
+            review_type: "discuss",
+            consensus_reached: false,
+            independent_findings: [{ title: "Wrong probe prediction", file: "src/calc.js", line: "4" }],
+            questions_for_next_round: ["Fix F01 first?"],
+          })}`;
+          res.write(`data: ${JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          })}\n\n`);
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+
+        // Call 5 (Case 3 auto-repair turn): ONLY submit_review tool allowed, returns cleanly mapped payload
+        const repairedArgs = {
+          verdict: "approve_with_notes",
+          consensus_status: "needs_reply",
+          summary: "Repaired drifted JSON into clean discuss schema.",
+          open_questions: [{ target: "technical", question: "Fix F01 first?" }],
+          findings: [{
+            severity: "risk",
+            title: "Wrong probe prediction",
+            file: "src/calc.js",
+            line: "4",
+            detail: "Probe received incorrect prediction values.",
+            suggestion: "Align probe target with committed predictions.",
+          }],
+          markdown_report: "# Repaired Round 1\n\nFixed drifted schema automatically.",
+        };
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "tc_s3_repair",
+                type: "function",
+                function: { name: "submit_review", arguments: JSON.stringify(repairedArgs) },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+        })}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-struct-data-"));
+  const repoDir = createTempGitRepo();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "struct-test", version: "1.7.1" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Struct Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-struct-1234",
+        model: "gpt-6.3-astra",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    // 1. Deep discuss via submit_review + cached_input_tokens accumulation
+    const s1 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Discuss calc.js division handling", mode: "deep", review_type: "discuss" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s1.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    const p1 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: s1.structuredContent.job_id } })).structuredContent.job;
+    const d1 = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: p1.review_id } })).structuredContent.record;
+    const c1Tools = (capturedBodies[0].tools || []).map((t) => t.function?.name || t.name);
+    assert.ok(c1Tools.includes("submit_review"), `Deep tools must include submit_review, got: ${c1Tools}`);
+    assert.equal(d1.verdict, "approve_with_notes");
+    assert.equal(d1.consensus_status, "needs_reply");
+    assert.equal(d1.findings.length, 1);
+    assert.equal(d1.open_questions.length, 1);
+    assert.equal(d1.summary, "Submitted cleanly via submit_review tool.");
+    assert.equal(d1.usage?.cached_input_tokens, 1500, "Must accumulate cached_input_tokens across turns");
+
+    // 2. Leading {"progress":...} wrapper + valid second JSON -> 1 call, NO repair turn
+    const s2 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Quick check with progress wrapper", mode: "quick" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s2.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(reqNum, 3, "Valid second JSON after progress wrapper must NOT trigger repair turn");
+    const p2 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: s2.structuredContent.job_id } })).structuredContent.job;
+    const d2 = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: p2.review_id } })).structuredContent.record;
+    assert.equal(d2.verdict, "lgtm");
+    assert.equal(d2.summary, "Clean after progress wrapper.");
+
+    // 3. Drifted custom-key JSON -> automatic 1-turn repair with ONLY submit_review tool
+    const s3 = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Quick discuss with drifted schema", mode: "quick", review_type: "discuss" },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, s3.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(reqNum, 5, "Drifted JSON must trigger exactly 1 automatic repair turn");
+    const repairTools = (capturedBodies[4].tools || []).map((t) => t.function?.name || t.name);
+    assert.deepEqual(repairTools, ["submit_review"], "Repair turn must expose ONLY submit_review");
+    const p3 = (await client.callTool({ name: "get_job_progress", arguments: { job_id: s3.structuredContent.job_id } })).structuredContent.job;
+    const d3 = (await client.callTool({ name: "app_get_history_detail", arguments: { review_id: p3.review_id } })).structuredContent.record;
+    assert.equal(d3.findings.length, 1);
+    assert.equal(d3.open_questions.length, 1);
+    assert.equal(d3.consensus_status, "needs_reply");
+    assert.ok(!d3.summary.startsWith("{"), `Summary must not start with raw JSON: ${d3.summary}`);
+    assert.equal(d3.summary, "Repaired drifted JSON into clean discuss schema.");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

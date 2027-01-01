@@ -139,7 +139,22 @@ export function ReviewDetail({
           label="Tokens"
           value={
             record.usage
-              ? `${formatTokens(record.usage.input_tokens)} in · ${formatTokens(record.usage.output_tokens)} out`
+              ? (() => {
+                  const cached = record.usage.cached_input_tokens;
+                  let cachedPart = "";
+                  if (cached !== undefined && cached > 0) {
+                    const denom =
+                      record.protocol === "anthropic_messages"
+                        ? (record.usage.input_tokens ?? 0) + cached
+                        : (record.usage.input_tokens ?? cached);
+                    const pct =
+                      denom > 0
+                        ? Math.min(100, Math.round((cached / denom) * 100))
+                        : null;
+                    cachedPart = ` (${formatTokens(cached)} cached${pct !== null ? ` · ${pct}%` : ""})`;
+                  }
+                  return `${formatTokens(record.usage.input_tokens)} in${cachedPart} · ${formatTokens(record.usage.output_tokens)} out`;
+                })()
               : "–"
           }
         />
