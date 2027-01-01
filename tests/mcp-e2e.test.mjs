@@ -2383,3 +2383,346 @@ test("Automatic Profile Failover: routes to enabled backup after 2 failures (504
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("Performance & Batch Tools: read_files, multi-query grep_search with context_lines, Turn 1 prefetch, prompt_cache_key/parallel_tool_calls + 400 fallback, and batch ACL", async () => {
+  let chatCalls = 0;
+  let anthropicCalls = 0;
+  let firstChatBody = null;
+  let secondChatBody = null;
+  let firstAnthropicBody = null;
+  const toolOutputs = {};
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : null;
+
+      if (req.url === "/oai/v1/chat/completions") {
+        chatCalls++;
+        if (chatCalls === 1) {
+          firstChatBody = body;
+          // Simulate relay rejecting prompt_cache_key -> must auto-retry cleanly without it!
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Unknown parameter: prompt_cache_key" } }));
+          return;
+        }
+        if (chatCalls === 2) {
+          secondChatBody = body;
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          const calls = [
+            {
+              id: "tc_batch_read",
+              name: "read_files",
+              args: {
+                items: [
+                  { file_path: "src/calc.js", start_line: 1, end_line: 10 },
+                  { file_path: "src/helper.js", start_line: 1, end_line: 20 },
+                  { file_path: "secrets/private.js" },
+                ],
+              },
+            },
+            {
+              id: "tc_batch_grep",
+              name: "grep_search",
+              args: {
+                context_lines: 1,
+                queries: [
+                  { query: "TARGET_ALPHA" },
+                  { query: "TARGET_BETA" },
+                ],
+              },
+            },
+          ];
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: calls.map((c, idx) => ({
+                      index: idx,
+                      id: c.id,
+                      type: "function",
+                      function: { name: c.name, arguments: JSON.stringify(c.args) },
+                    })),
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        for (const m of body.messages || []) {
+          if (m.role === "tool" && m.tool_call_id) {
+            toolOutputs[m.tool_call_id] = String(m.content || "");
+          }
+        }
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Batch tools and prefetch verified.",
+          findings: [],
+          markdown_report: "# LGTM\n\nBatch tools verified.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: okJson }, finish_reason: "stop" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+
+      if (req.url === "/ant/v1/messages") {
+        anthropicCalls++;
+        if (anthropicCalls === 1) {
+          firstAnthropicBody = body;
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Extra inputs are not permitted: cache_control" } }));
+          return;
+        }
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Anthropic cache_control fallback succeeded.",
+          findings: [],
+          markdown_report: "# LGTM\n\nAnthropic fallback OK.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: okJson } })}\n\n`);
+        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } })}\n\n`);
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-perf-data-"));
+  const repoDir = createTempGitRepo();
+
+  fs.mkdirSync(path.join(repoDir, "secrets"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, "src", "helper.js"),
+    "// before line alpha\nexport const alpha = 'TARGET_ALPHA';\n// after line alpha\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(repoDir, "src", "calc.js"),
+    "// before line beta\nexport const beta = 'TARGET_BETA';\nexport function add(a, b) { return a + b; }\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(repoDir, "secrets", "private.js"),
+    "export const secret = 'TARGET_ALPHA_SECRET';\n",
+    "utf8",
+  );
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add perf test files"], { cwd: repoDir, stdio: "ignore" });
+  fs.writeFileSync(
+    path.join(repoDir, "src", "calc.js"),
+    "// before line beta\nexport const beta = 'TARGET_BETA';\nexport function add(a, b) { return a + b + 0; }\n",
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "perf-test", version: "1.7.0" });
+
+  try {
+    await client.connect(transport);
+    const oaiProf = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "OAI Perf",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/oai/v1`,
+        api_key: "sk-oai-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        denied_paths: ["secrets/"],
+        set_active: true,
+      },
+    })).structuredContent.profile;
+
+    const startOai = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Test batch tools & prefetch", mode: "deep", profile: oaiProf.id },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startOai.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+
+    // 1. Prompt Cache key + parallel_tool_calls + HTTP 400 fallback
+    assert.equal(firstChatBody.parallel_tool_calls, true, "Must set parallel_tool_calls: true");
+    assert.ok(String(firstChatBody.prompt_cache_key || "").startsWith("cr_"), "Must send stable prompt_cache_key");
+    assert.equal("prompt_cache_key" in secondChatBody, false, "Must strip prompt_cache_key on 400 fallback");
+    assert.equal(secondChatBody.parallel_tool_calls, true, "Should keep parallel_tool_calls when only cache key was rejected");
+
+    // 2. Turn 1 prefetch includes git diff & repo layout
+    const initialUserMsg = JSON.stringify(firstChatBody.messages);
+    assert.ok(initialUserMsg.includes("Prefetched Git Diff"), "Turn 1 must prefetch small git diff");
+    assert.ok(initialUserMsg.includes("Prefetched Repository Layout"), "Turn 1 must prefetch repo layout");
+
+    // 3. read_files batch-reads allowed files and isolates denied file error cleanly
+    assert.ok(toolOutputs.tc_batch_read.includes("TARGET_BETA"), "read_files must return src/calc.js");
+    assert.ok(toolOutputs.tc_batch_read.includes("TARGET_ALPHA"), "read_files must return src/helper.js");
+    assert.ok(toolOutputs.tc_batch_read.includes("[Error: Access denied"), "read_files must isolate denied_paths error");
+    assert.ok(!toolOutputs.tc_batch_read.includes("TARGET_ALPHA_SECRET"), "read_files must not leak denied file content");
+
+    // 4. grep_search multi-query + context_lines + ACL
+    assert.ok(toolOutputs.tc_batch_grep.includes('=== Query [1/2]: "TARGET_ALPHA" ==='), "grep_search must format batch query 1");
+    assert.ok(toolOutputs.tc_batch_grep.includes('=== Query [2/2]: "TARGET_BETA" ==='), "grep_search must format batch query 2");
+    assert.ok(toolOutputs.tc_batch_grep.includes("// before line alpha"), "grep_search context_lines must include preceding line");
+    assert.ok(toolOutputs.tc_batch_grep.includes("// after line alpha"), "grep_search context_lines must include following line");
+    assert.ok(!toolOutputs.tc_batch_grep.includes("TARGET_ALPHA_SECRET"), "grep_search must not leak denied file");
+
+    // 5. Anthropic cache_control + HTTP 400 fallback
+    const antProf = (await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "Anthropic Cache",
+        protocol: "anthropic_messages",
+        base_url: `${baseUrl}/ant`,
+        api_key: "sk-ant-1234",
+        model: "claude-sonnet-4-6",
+        proxy_mode: "direct",
+      },
+    })).structuredContent.profile;
+    const startAnt = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: repoDir, intent: "Test Anthropic cache_control fallback", mode: "deep", profile: antProf.id },
+    });
+    await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startAnt.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.equal(anthropicCalls, 2, "Must retry once without cache_control on 400");
+    assert.equal(firstAnthropicBody.system[0]?.cache_control?.type, "ephemeral", "Must send cache_control on Anthropic system block");
+    assert.equal(firstAnthropicBody.tools.at(-1)?.cache_control?.type, "ephemeral", "Must send cache_control on last Anthropic tool");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Non-Git Workspace Detection: omits git_diff, skips git prefetch, and instructs model not to use git", async () => {
+  const capturedBodies = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        capturedBodies.push(body);
+        const okJson = JSON.stringify({
+          verdict: "lgtm",
+          summary: "Non-Git workspace reviewed without git.",
+          findings: [],
+          markdown_report: "# LGTM\n\nNon-Git review complete.",
+        });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: okJson }, finish_reason: "stop" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-nongit-data-"));
+  const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), "cr-nongit-ws-"));
+  fs.mkdirSync(path.join(plainDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(plainDir, "src", "main.py"), "print('hello non-git')\n", "utf8");
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_BUNDLE, "--data-dir", dataDir, "--ui-html", UI_BUNDLE, "--plugin-root", ROOT],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "nongit-test", version: "1.7.0" });
+
+  try {
+    await client.connect(transport);
+    await client.callTool({
+      name: "app_save_profile",
+      arguments: {
+        name: "NonGit Mock",
+        protocol: "openai_chat",
+        base_url: `${baseUrl}/v1`,
+        api_key: "sk-nongit-1234",
+        model: "gpt-5.4",
+        proxy_mode: "direct",
+        set_active: true,
+      },
+    });
+
+    // 1. Deep mode on non-Git workspace
+    const startDeep = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: plainDir, intent: "Review plain folder script", mode: "deep" },
+    });
+    const { stdout: deepOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startDeep.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(deepOut.includes("Verdict: LGTM"), `Expected LGTM for deep non-Git review:\n${deepOut}`);
+
+    const deepBody = capturedBodies[0];
+    assert.ok(deepBody, "Must capture deep request body");
+    const deepToolNames = (deepBody.tools || []).map((t) => t.function?.name || t.name);
+    assert.ok(!deepToolNames.includes("git_diff"), `git_diff must be omitted in non-Git workspace, got: ${deepToolNames}`);
+    for (const expectedTool of ["read_files", "read_file", "grep_search", "list_files"]) {
+      assert.ok(deepToolNames.includes(expectedTool), `Expected tool ${expectedTool} to remain available`);
+    }
+    const deepSysMsg = String(deepBody.messages.find((m) => m.role === "system")?.content || "");
+    const deepUserMsg = String(deepBody.messages.find((m) => m.role === "user")?.content || "");
+    assert.ok(deepSysMsg.includes("NOT a Git repository"), `Deep system prompt must mention non-Git status:\n${deepSysMsg}`);
+    assert.ok(deepUserMsg.includes("NOT a Git repository"), `Deep user prompt must mention non-Git status:\n${deepUserMsg}`);
+    assert.ok(!deepUserMsg.includes("Prefetched Git Diff"), "Deep user prompt must not include Prefetched Git Diff");
+    assert.ok(deepUserMsg.includes("Prefetched Repository Layout"), "Deep user prompt should include layout prefetch");
+
+    // 2. Quick mode on non-Git workspace
+    const startQuick = await client.callTool({
+      name: "cross_review",
+      arguments: { repo_path: plainDir, intent: "Quick review plain folder", mode: "quick" },
+    });
+    const { stdout: quickOut } = await execFileAsync(
+      PYTHON_BIN,
+      [WAIT_SCRIPT, startQuick.structuredContent.job_id, "--data-dir", dataDir, "--interval", "0.2"],
+      { timeout: 15_000 },
+    );
+    assert.ok(quickOut.includes("Verdict: LGTM"), `Expected LGTM for quick non-Git review:\n${quickOut}`);
+
+    const quickBody = capturedBodies[1];
+    const quickSysMsg = String(quickBody.messages.find((m) => m.role === "system")?.content || "");
+    const quickUserMsg = String(quickBody.messages.find((m) => m.role === "user")?.content || "");
+    assert.ok(quickSysMsg.includes("NOT a Git repository"), "Quick system prompt must mention non-Git status");
+    assert.ok(quickUserMsg.includes("NOT a Git repository"), "Quick user prompt must mention non-Git status");
+    assert.ok(!quickUserMsg.includes("## Git Diff"), "Quick user prompt must skip Git Diff section");
+    assert.ok(quickUserMsg.includes("## Repository Layout"), "Quick user prompt should include Repository Layout fallback");
+  } finally {
+    await client.close();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(plainDir, { recursive: true, force: true });
+  }
+});

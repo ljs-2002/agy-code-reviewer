@@ -14,7 +14,12 @@ import {
 
 export function buildOpenAiChatPayload(
   req: ProviderTurnRequest,
-  opts?: { stream?: boolean; includeUsage?: boolean },
+  opts?: {
+    stream?: boolean;
+    includeUsage?: boolean;
+    includePromptCacheKey?: boolean;
+    includeParallelToolCalls?: boolean;
+  },
 ): Record<string, unknown> {
   const { profile, systemPrompt, messages, tools, maxTokensOverride } = req;
 
@@ -89,6 +94,10 @@ export function buildOpenAiChatPayload(
     payload.service_tier = "priority";
   }
 
+  if (req.promptCacheKey && opts?.includePromptCacheKey !== false) {
+    payload.prompt_cache_key = req.promptCacheKey;
+  }
+
   if (tools && tools.length > 0) {
     payload.tools = tools.map((t) => ({
       type: "function",
@@ -99,6 +108,9 @@ export function buildOpenAiChatPayload(
       },
     }));
     payload.tool_choice = "auto";
+    if (opts?.includeParallelToolCalls !== false) {
+      payload.parallel_tool_calls = true;
+    }
   }
 
   return payload;
@@ -133,12 +145,16 @@ export async function callOpenAiChat(
     signal,
   });
 
-  // Compatibility fallback: some OpenAI-compatible gateways reject stream_options or max_completion_tokens
+  // Compatibility fallback: some OpenAI-compatible gateways reject stream_options, max_completion_tokens, prompt_cache_key, or parallel_tool_calls
   if (
     res.statusCode === 400 &&
     (/stream_options/i.test(res.bodyText) ||
       ("max_completion_tokens" in payload &&
-        /max_completion_tokens/i.test(res.bodyText)))
+        /max_completion_tokens/i.test(res.bodyText)) ||
+      ("prompt_cache_key" in payload &&
+        /prompt_cache_key|cache_key/i.test(res.bodyText)) ||
+      ("parallel_tool_calls" in payload &&
+        /parallel_tool_calls/i.test(res.bodyText)))
   ) {
     const retryPayload = { ...payload };
     if (/stream_options/i.test(res.bodyText)) {
@@ -150,6 +166,18 @@ export async function callOpenAiChat(
     ) {
       retryPayload.max_tokens = retryPayload.max_completion_tokens;
       delete retryPayload.max_completion_tokens;
+    }
+    if (
+      "prompt_cache_key" in retryPayload &&
+      /prompt_cache_key|cache_key/i.test(res.bodyText)
+    ) {
+      delete retryPayload.prompt_cache_key;
+    }
+    if (
+      "parallel_tool_calls" in retryPayload &&
+      /parallel_tool_calls/i.test(res.bodyText)
+    ) {
+      delete retryPayload.parallel_tool_calls;
     }
     payload = retryPayload;
     res = await sendHttpRequest({

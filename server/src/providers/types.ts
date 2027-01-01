@@ -56,6 +56,8 @@ export interface ProviderTurnRequest {
   tools?: ProviderToolDefinition[];
   /** Override max_tokens for lightweight calls like connection tests. */
   maxTokensOverride?: number;
+  /** Optional stable key for provider prompt caching across turns of the same review. */
+  promptCacheKey?: string;
   /** Optional abort signal for immediate job cancellation. */
   signal?: AbortSignal;
   /** Custom retry backoff schedule in ms; omit for default [5s, 10s, 15s], pass [] to disable retries. */

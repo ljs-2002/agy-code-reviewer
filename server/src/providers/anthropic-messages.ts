@@ -27,6 +27,7 @@ const EFFORT_TO_BUDGET: Record<
 export function buildAnthropicPayload(
   req: ProviderTurnRequest,
   stream = true,
+  useCacheControl = true,
 ): {
   payload: Record<string, unknown>;
   extraHeaders: Record<string, string>;
@@ -83,11 +84,47 @@ export function buildAnthropicPayload(
   const baseMaxTokens = maxTokensOverride ?? profile.max_tokens ?? 4096;
   const payload: Record<string, unknown> = {
     model: profile.model,
-    system: systemPrompt,
+    system: useCacheControl
+      ? [
+          {
+            type: "text",
+            text: systemPrompt,
+            cache_control: { type: "ephemeral" },
+          },
+        ]
+      : systemPrompt,
     messages: wireMessages,
     max_tokens: baseMaxTokens,
     stream,
   };
+
+  if (useCacheControl && wireMessages.length >= 2) {
+    for (let i = wireMessages.length - 1; i >= 0; i--) {
+      const m = wireMessages[i];
+      if (m.role !== "user") continue;
+      if (typeof m.content === "string" && m.content.length > 0) {
+        m.content = [
+          {
+            type: "text",
+            text: m.content,
+            cache_control: { type: "ephemeral" },
+          },
+        ];
+        break;
+      }
+      if (Array.isArray(m.content) && m.content.length > 0) {
+        const lastIdx = m.content.length - 1;
+        const lastBlock = m.content[lastIdx] as Record<string, unknown>;
+        if (lastBlock && typeof lastBlock === "object") {
+          m.content = [
+            ...m.content.slice(0, lastIdx),
+            { ...lastBlock, cache_control: { type: "ephemeral" } },
+          ];
+          break;
+        }
+      }
+    }
+  }
 
   const extraHeaders: Record<string, string> = {};
   const effort = profile.reasoning_effort;
@@ -117,10 +154,13 @@ export function buildAnthropicPayload(
   }
 
   if (tools && tools.length > 0) {
-    payload.tools = tools.map((t) => ({
+    payload.tools = tools.map((t, idx) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
+      ...(useCacheControl && idx === tools.length - 1
+        ? { cache_control: { type: "ephemeral" } }
+        : {}),
     }));
   }
 
@@ -132,27 +172,42 @@ export async function callAnthropicMessages(
 ): Promise<ProviderTurnResponse> {
   const { profile, signal } = req;
   const endpoint = resolveEndpointUrl(profile.base_url, "anthropic_messages");
-  const { payload, extraHeaders } = buildAnthropicPayload(req, true);
+  let { payload, extraHeaders } = buildAnthropicPayload(req, true, true);
 
-  const headers: Record<string, string> = {
+  const buildHeaders = (extra: Record<string, string>) => ({
     "Content-Type": "application/json",
     Accept: "text/event-stream, application/json",
     "anthropic-version": "2023-06-01",
     ...(profile.api_key ? { "x-api-key": profile.api_key } : {}),
-    ...extraHeaders,
+    ...extra,
     ...(profile.custom_headers || {}),
-  };
+  });
 
-  const res = await sendHttpRequest({
+  let res = await sendHttpRequest({
     url: endpoint,
     method: "POST",
-    headers,
+    headers: buildHeaders(extraHeaders),
     body: JSON.stringify(payload),
     timeoutMs: profile.timeout_ms ?? 120_000,
     proxyMode: profile.proxy_mode,
     proxyUrl: profile.proxy_url,
     signal,
   });
+
+  // Compatibility fallback: some Anthropic-compatible relays reject cache_control blocks
+  if (res.statusCode === 400 && /cache_control|ephemeral/i.test(res.bodyText)) {
+    ({ payload, extraHeaders } = buildAnthropicPayload(req, true, false));
+    res = await sendHttpRequest({
+      url: endpoint,
+      method: "POST",
+      headers: buildHeaders(extraHeaders),
+      body: JSON.stringify(payload),
+      timeoutMs: profile.timeout_ms ?? 120_000,
+      proxyMode: profile.proxy_mode,
+      proxyUrl: profile.proxy_url,
+      signal,
+    });
+  }
 
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new Error(extractErrorMessage(res.statusCode, res.bodyText));

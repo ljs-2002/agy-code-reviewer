@@ -14,9 +14,31 @@ import {
 
 export function buildOpenAiResponsesPayload(
   req: ProviderTurnRequest,
-  stream = true,
-  includeEncryptedReasoning = true,
+  streamOrOpts:
+    | boolean
+    | {
+        stream?: boolean;
+        includeEncryptedReasoning?: boolean;
+        includePromptCacheKey?: boolean;
+        includeParallelToolCalls?: boolean;
+      } = true,
+  includeEncryptedReasoningArg = true,
 ): Record<string, unknown> {
+  const opts =
+    typeof streamOrOpts === "boolean"
+      ? {
+          stream: streamOrOpts,
+          includeEncryptedReasoning: includeEncryptedReasoningArg,
+          includePromptCacheKey: true,
+          includeParallelToolCalls: true,
+        }
+      : {
+          stream: streamOrOpts.stream ?? true,
+          includeEncryptedReasoning:
+            streamOrOpts.includeEncryptedReasoning ?? true,
+          includePromptCacheKey: streamOrOpts.includePromptCacheKey ?? true,
+          includeParallelToolCalls: streamOrOpts.includeParallelToolCalls ?? true,
+        };
   const { profile, systemPrompt, messages, tools, maxTokensOverride } = req;
 
   const input: Array<Record<string, unknown>> = [];
@@ -73,14 +95,18 @@ export function buildOpenAiResponsesPayload(
     instructions: systemPrompt,
     input,
     store: false,
-    stream,
+    stream: opts.stream,
     max_output_tokens: maxTokensOverride ?? profile.max_tokens ?? 4096,
   };
+
+  if (req.promptCacheKey && opts.includePromptCacheKey) {
+    payload.prompt_cache_key = req.promptCacheKey;
+  }
 
   const effort = profile.reasoning_effort;
   if (effort && effort !== "default" && effort !== "off") {
     payload.reasoning = { effort };
-    if (includeEncryptedReasoning) {
+    if (opts.includeEncryptedReasoning) {
       payload.include = ["reasoning.encrypted_content"];
     }
   }
@@ -97,6 +123,9 @@ export function buildOpenAiResponsesPayload(
       parameters: t.parameters,
     }));
     payload.tool_choice = "auto";
+    if (opts.includeParallelToolCalls) {
+      payload.parallel_tool_calls = true;
+    }
   }
 
   return payload;
@@ -128,13 +157,25 @@ export async function callOpenAiResponses(
     signal,
   });
 
-  // Compatibility fallback: some relays reject include=["reasoning.encrypted_content"]
+  // Compatibility fallback: some relays reject include=["reasoning.encrypted_content"], prompt_cache_key, or parallel_tool_calls
   if (
     res.statusCode === 400 &&
-    "include" in payload &&
-    /include|encrypted_content/i.test(res.bodyText)
+    (("include" in payload && /include|encrypted_content/i.test(res.bodyText)) ||
+      ("prompt_cache_key" in payload && /prompt_cache_key|cache_key/i.test(res.bodyText)) ||
+      ("parallel_tool_calls" in payload && /parallel_tool_calls/i.test(res.bodyText)))
   ) {
-    payload = buildOpenAiResponsesPayload(req, true, false);
+    const body = res.bodyText;
+    const dropInclude = "include" in payload && /include|encrypted_content/i.test(body);
+    const dropCacheKey =
+      "prompt_cache_key" in payload && /prompt_cache_key|cache_key/i.test(body);
+    const dropParallel =
+      "parallel_tool_calls" in payload && /parallel_tool_calls/i.test(body);
+    payload = buildOpenAiResponsesPayload(req, {
+      stream: true,
+      includeEncryptedReasoning: !dropInclude,
+      includePromptCacheKey: !dropCacheKey,
+      includeParallelToolCalls: !dropParallel,
+    });
     res = await sendHttpRequest({
       url: endpoint,
       method: "POST",

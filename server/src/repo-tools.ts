@@ -7,9 +7,13 @@ import type { ProviderToolDefinition } from "./providers/types.js";
 const execFileAsync = promisify(execFile);
 
 export const MAX_DIFF_BYTES = 32 * 1024;
-export const MAX_READ_BYTES = 24 * 1024;
-export const MAX_READ_LINES = 400;
+export const MAX_READ_BYTES = 48 * 1024;
+export const MAX_READ_LINES = 800;
+export const MAX_BATCH_READ_ITEMS = 10;
+export const MAX_BATCH_READ_BYTES = 96 * 1024;
 export const MAX_GREP_BYTES = 20 * 1024;
+export const MAX_BATCH_GREP_QUERIES = 8;
+export const MAX_BATCH_GREP_BYTES = 40 * 1024;
 export const MAX_GREP_MATCHES = 80;
 export const MAX_GREP_MS = 5_000;
 export const MAX_LIST_ENTRIES = 200;
@@ -413,7 +417,7 @@ export const REPO_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
   {
     name: "read_file",
     description:
-      "Read lines from a text file inside the repository (Jupyter .ipynb files are automatically cleaned of base64 image outputs and overly long logs). Returns 1-indexed line numbers.",
+      "Read lines from a single text file inside the repository (Jupyter .ipynb files are automatically cleaned of base64 image outputs and overly long logs). Returns 1-indexed line numbers (max 800 lines per call). To read 2 or more files or line ranges, prefer read_files to avoid extra round-trips.",
     parameters: {
       type: "object",
       properties: {
@@ -427,22 +431,84 @@ export const REPO_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
         },
         end_line: {
           type: "number",
-          description: "1-indexed inclusive end line (max 400 lines per call).",
+          description: "1-indexed inclusive end line (max 800 lines per call).",
         },
       },
       required: ["file_path"],
     },
   },
   {
+    name: "read_files",
+    description:
+      "Batch-read up to 10 files or multiple line ranges of large files in a single tool call (up to 96 KB total). STRONGLY preferred over calling read_file repeatedly across separate turns.",
+    parameters: {
+      type: "object",
+      properties: {
+        items: {
+          type: "array",
+          description:
+            "List of file read requests (1 to 10 items). May mix different files and multiple ranges of the same file.",
+          items: {
+            type: "object",
+            properties: {
+              file_path: {
+                type: "string",
+                description: "Relative path to the file inside the repository.",
+              },
+              start_line: {
+                type: "number",
+                description: "1-indexed start line (default 1).",
+              },
+              end_line: {
+                type: "number",
+                description:
+                  "1-indexed inclusive end line (max 800 lines per item).",
+              },
+            },
+            required: ["file_path"],
+          },
+        },
+      },
+      required: ["items"],
+    },
+  },
+  {
     name: "grep_search",
     description:
-      "Search for a text or regex pattern across files inside the repository to trace call sites, definitions, and usages.",
+      "Search for one or multiple text/regex patterns across files inside the repository. Use queries[] to batch up to 8 searches in one call, and context_lines (0-3) to inspect surrounding lines without extra read_file turns.",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "Text or regular expression pattern to search for.",
+          description:
+            "Single text or regular expression pattern to search for (omit when using queries[]).",
+        },
+        queries: {
+          type: "array",
+          description:
+            "Optional batch of up to 8 search requests executed in one call. Each item inherits omitted flags from the top level.",
+          items: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description: "Text or regex pattern to search for.",
+              },
+              subpath: {
+                type: "string",
+                description: "Optional relative subdirectory or file.",
+              },
+              is_regex: { type: "boolean" },
+              case_sensitive: { type: "boolean" },
+              file_glob: { type: "string" },
+              context_lines: {
+                type: "number",
+                description: "Surrounding context lines (0-3).",
+              },
+            },
+            required: ["query"],
+          },
         },
         subpath: {
           type: "string",
@@ -462,8 +528,12 @@ export const REPO_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
           description:
             "Optional simple filename suffix/glob filter (e.g. '*.ts', '*.py').",
         },
+        context_lines: {
+          type: "number",
+          description:
+            "Optional number of surrounding context lines before and after each match (0-3, default 0).",
+        },
       },
-      required: ["query"],
     },
   },
   {
@@ -776,17 +846,46 @@ export class RepoSandbox {
             }),
             isError: false,
           };
-        case "grep_search":
+        case "read_files": {
+          const rawItems = Array.isArray(args.items) ? args.items : [];
+          const items = rawItems
+            .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object"))
+            .map((it) => ({
+              file_path: String(it.file_path ?? ""),
+              start_line: asOptNumber(it.start_line),
+              end_line: asOptNumber(it.end_line),
+            }));
+          return {
+            output: this.readFiles({ items }),
+            isError: false,
+          };
+        }
+        case "grep_search": {
+          const rawQueries = Array.isArray(args.queries)
+            ? args.queries
+                .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+                .map((q) => ({
+                  query: String(q.query ?? ""),
+                  subpath: asOptString(q.subpath),
+                  is_regex: asOptBoolean(q.is_regex),
+                  case_sensitive: asOptBoolean(q.case_sensitive),
+                  file_glob: asOptString(q.file_glob),
+                  context_lines: asOptNumber(q.context_lines),
+                }))
+            : undefined;
           return {
             output: this.grepSearch({
-              query: String(args.query ?? ""),
+              query: asOptString(args.query) ?? "",
+              queries: rawQueries,
               subpath: asOptString(args.subpath),
               is_regex: asOptBoolean(args.is_regex),
               case_sensitive: asOptBoolean(args.case_sensitive),
               file_glob: asOptString(args.file_glob),
+              context_lines: asOptNumber(args.context_lines),
             }),
             isError: false,
           };
+        }
         case "list_files":
           return {
             output: this.listFiles({
@@ -797,7 +896,7 @@ export class RepoSandbox {
           };
         default:
           return {
-            output: `Unknown read-only tool: ${name}. Available tools: git_diff, read_file, grep_search, list_files.`,
+            output: `Unknown read-only tool: ${name}. Available tools: git_diff, read_files, read_file, grep_search, list_files.`,
             isError: true,
           };
       }
@@ -806,6 +905,19 @@ export class RepoSandbox {
         output: `Tool error (${name}): ${err instanceof Error ? err.message : String(err)}`,
         isError: true,
       };
+    }
+  }
+
+  async isGitRepo(signal?: AbortSignal): Promise<boolean> {
+    try {
+      const out = await this.runGit(
+        ["rev-parse", "--is-inside-work-tree"],
+        signal,
+      );
+      return out.trim() === "true";
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return false;
     }
   }
 
@@ -1011,16 +1123,139 @@ export class RepoSandbox {
     );
   }
 
+  readFiles(opts: {
+    items: Array<{ file_path: string; start_line?: number; end_line?: number }>;
+  }): string {
+    if (!Array.isArray(opts.items) || opts.items.length === 0) {
+      throw new Error("items must be a non-empty array of file read requests.");
+    }
+    const capped = opts.items.slice(0, MAX_BATCH_READ_ITEMS);
+    const omittedCount = opts.items.length - capped.length;
+    const sections: string[] = [];
+    let remainingBytes = MAX_BATCH_READ_BYTES;
+
+    for (let i = 0; i < capped.length; i++) {
+      const item = capped[i];
+      const itemsLeft = capped.length - i;
+      const fairShare = Math.min(
+        MAX_READ_BYTES,
+        Math.max(2048, Math.floor(remainingBytes / itemsLeft)),
+      );
+      if (remainingBytes < 512) {
+        sections.push(
+          `=== [${i + 1}/${capped.length}] ${item.file_path} ===\n[Skipped: batch byte budget exhausted; read in next call]`,
+        );
+        continue;
+      }
+      try {
+        const text = this.readFile({
+          file_path: item.file_path,
+          start_line: item.start_line,
+          end_line: item.end_line,
+          maxBytes: fairShare,
+        });
+        const section = `=== [${i + 1}/${capped.length}] ${item.file_path} ===\n${text}`;
+        remainingBytes -= Buffer.byteLength(section, "utf8");
+        sections.push(section);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const section = `=== [${i + 1}/${capped.length}] ${item.file_path} ===\n[Error: ${msg}]`;
+        remainingBytes -= Buffer.byteLength(section, "utf8");
+        sections.push(section);
+      }
+    }
+
+    if (omittedCount > 0) {
+      sections.push(
+        `...(${omittedCount} additional item(s) omitted; max ${MAX_BATCH_READ_ITEMS} items per read_files call)`,
+      );
+    }
+    return sections.join("\n\n");
+  }
+
   grepSearch(opts: {
+    query?: string;
+    queries?: Array<{
+      query: string;
+      subpath?: string;
+      is_regex?: boolean;
+      case_sensitive?: boolean;
+      file_glob?: string;
+      context_lines?: number;
+    }>;
+    subpath?: string;
+    is_regex?: boolean;
+    case_sensitive?: boolean;
+    file_glob?: string;
+    context_lines?: number;
+    maxBytes?: number;
+  }): string {
+    if (Array.isArray(opts.queries) && opts.queries.length > 0) {
+      const capped = opts.queries.slice(0, MAX_BATCH_GREP_QUERIES);
+      const omitted = opts.queries.length - capped.length;
+      const sections: string[] = [];
+      let remainingBytes = MAX_BATCH_GREP_BYTES;
+
+      for (let i = 0; i < capped.length; i++) {
+        const q = capped[i];
+        const itemsLeft = capped.length - i;
+        const fairShare = Math.min(
+          MAX_GREP_BYTES,
+          Math.max(2048, Math.floor(remainingBytes / itemsLeft)),
+        );
+        const label = String(q.query ?? "").slice(0, 60);
+        try {
+          const out = this.grepSearchSingle({
+            query: String(q.query ?? ""),
+            subpath: q.subpath ?? opts.subpath,
+            is_regex: q.is_regex ?? opts.is_regex,
+            case_sensitive: q.case_sensitive ?? opts.case_sensitive,
+            file_glob: q.file_glob ?? opts.file_glob,
+            context_lines: q.context_lines ?? opts.context_lines,
+            maxBytes: fairShare,
+          });
+          const sec = `=== Query [${i + 1}/${capped.length}]: "${label}" ===\n${out}`;
+          remainingBytes -= Buffer.byteLength(sec, "utf8");
+          sections.push(sec);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const sec = `=== Query [${i + 1}/${capped.length}]: "${label}" ===\n[Error: ${msg}]`;
+          remainingBytes -= Buffer.byteLength(sec, "utf8");
+          sections.push(sec);
+        }
+      }
+
+      if (omitted > 0) {
+        sections.push(
+          `...(${omitted} additional query(s) omitted; max ${MAX_BATCH_GREP_QUERIES} queries per grep_search call)`,
+        );
+      }
+      return sections.join("\n\n");
+    }
+
+    return this.grepSearchSingle({
+      query: opts.query ?? "",
+      subpath: opts.subpath,
+      is_regex: opts.is_regex,
+      case_sensitive: opts.case_sensitive,
+      file_glob: opts.file_glob,
+      context_lines: opts.context_lines,
+      maxBytes: opts.maxBytes,
+    });
+  }
+
+  private grepSearchSingle(opts: {
     query: string;
     subpath?: string;
     is_regex?: boolean;
     case_sensitive?: boolean;
     file_glob?: string;
+    context_lines?: number;
+    maxBytes?: number;
   }): string {
     const query = (opts.query || "").trim();
     if (!query) {
-      throw new Error("query is required.");
+      throw new Error("query is required (or pass a non-empty queries[] array).");
     }
     if (query.length > 300) {
       throw new Error("query is too long (max 300 characters).");
@@ -1030,6 +1265,12 @@ export class RepoSandbox {
         "Potentially catastrophic nested-quantifier regex rejected; simplify pattern or set is_regex=false.",
       );
     }
+
+    const contextLines = Math.max(
+      0,
+      Math.min(3, Math.floor(opts.context_lines ?? 0)),
+    );
+    const maxBytes = opts.maxBytes ?? MAX_GREP_BYTES;
 
     const rootDir = this.resolveSafePath(opts.subpath);
     const rootStat = fs.statSync(rootDir);
@@ -1060,14 +1301,15 @@ export class RepoSandbox {
     const globRegex = opts.file_glob
       ? simpleGlobToRegExp(opts.file_glob)
       : null;
-    const matches: string[] = [];
+    const outputLines: string[] = [];
+    let matchCount = 0;
     let filesScanned = 0;
     let timedOut = false;
     const maxFilesToScan = 2000;
     const deadline = Date.now() + MAX_GREP_MS;
 
     const walk = (current: string) => {
-      if (matches.length >= MAX_GREP_MATCHES || filesScanned >= maxFilesToScan) {
+      if (matchCount >= MAX_GREP_MATCHES || filesScanned >= maxFilesToScan) {
         return;
       }
       if (Date.now() > deadline) {
@@ -1108,6 +1350,7 @@ export class RepoSandbox {
           ? sanitizeIpynbContent(buf.toString("utf8"))
           : buf.toString("utf8");
         const lines = content.split(/\r?\n/);
+        let lastPrintedLine = -1;
         for (let i = 0; i < lines.length; i++) {
           if ((i & 255) === 0 && Date.now() > deadline) {
             timedOut = true;
@@ -1115,8 +1358,23 @@ export class RepoSandbox {
           }
           regex.lastIndex = 0;
           if (regex.test(lines[i])) {
-            matches.push(`${rel}:${i + 1}: ${lines[i].slice(0, 240)}`);
-            if (matches.length >= MAX_GREP_MATCHES) break;
+            matchCount++;
+            if (contextLines === 0) {
+              outputLines.push(`${rel}:${i + 1}: ${lines[i].slice(0, 240)}`);
+            } else {
+              const winStart = Math.max(0, i - contextLines);
+              const winEnd = Math.min(lines.length - 1, i + contextLines);
+              if (lastPrintedLine >= 0 && winStart > lastPrintedLine + 1) {
+                outputLines.push("--");
+              }
+              const printFrom = Math.max(winStart, lastPrintedLine + 1);
+              for (let j = printFrom; j <= winEnd; j++) {
+                const sep = j === i ? ":" : "-";
+                outputLines.push(`${rel}:${j + 1}${sep} ${lines[j].slice(0, 240)}`);
+              }
+              lastPrintedLine = Math.max(lastPrintedLine, winEnd);
+            }
+            if (matchCount >= MAX_GREP_MATCHES) break;
           }
         }
         return;
@@ -1146,7 +1404,7 @@ export class RepoSandbox {
           walk(childPath);
           if (
             timedOut ||
-            matches.length >= MAX_GREP_MATCHES ||
+            matchCount >= MAX_GREP_MATCHES ||
             filesScanned >= maxFilesToScan
           ) {
             return;
@@ -1157,7 +1415,7 @@ export class RepoSandbox {
 
     walk(rootDir);
 
-    if (matches.length === 0) {
+    if (matchCount === 0) {
       return timedOut
         ? `Search timed out after ${MAX_GREP_MS / 1000}s with no matches (scanned ${filesScanned} files); narrow subpath or query.`
         : `No matches found for "${query}" (scanned ${filesScanned} files).`;
@@ -1165,12 +1423,12 @@ export class RepoSandbox {
 
     const footer = timedOut
       ? `\n...(search stopped at ${MAX_GREP_MS / 1000}s limit; refine subpath or query)`
-      : matches.length >= MAX_GREP_MATCHES
+      : matchCount >= MAX_GREP_MATCHES
         ? `\n...(capped at ${MAX_GREP_MATCHES} matches; refine query or subpath)`
         : "";
     return truncateUtf8(
-      matches.join("\n") + footer,
-      MAX_GREP_BYTES,
+      outputLines.join("\n") + footer,
+      maxBytes,
       "\n...[grep output truncated]",
     );
   }

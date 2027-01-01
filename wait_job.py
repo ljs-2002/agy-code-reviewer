@@ -84,7 +84,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Wait for a code-reviewer job to finish.")
     parser.add_argument("job_id", help="Background review job ID (e.g. job_a1b2c3d4e5)")
     parser.add_argument("--data-dir", dest="data_dir", default=None, help="Plugin data directory")
-    parser.add_argument("--interval", type=float, default=1.0, help="Poll interval in seconds (default 1.0)")
+    parser.add_argument("--interval", type=float, default=0.5, help="Poll interval in seconds (default 0.5)")
     args = parser.parse_args()
 
     if not SAFE_JOB_RE.match(args.job_id):

@@ -280,6 +280,7 @@ export interface FailoverCallParams {
   systemPrompt: string;
   messages: ProviderConversationMessage[];
   tools?: ProviderToolDefinition[];
+  promptCacheKey?: string;
   signal?: AbortSignal;
   retryDelaysMs?: number[];
   onRetry?: (info: ProviderRetryInfo & { profile: ProfileStored }) => void;
@@ -372,6 +373,7 @@ export async function callProviderTurnWithFailover(
       systemPrompt: params.systemPrompt,
       messages: params.messages,
       tools: params.tools,
+      promptCacheKey: params.promptCacheKey,
       signal: params.signal,
       retryDelaysMs: params.retryDelaysMs,
       onRetry: params.onRetry
@@ -403,6 +405,7 @@ export async function callProviderTurnWithFailover(
           systemPrompt: params.systemPrompt,
           messages: turnMessages,
           tools: params.tools,
+          promptCacheKey: params.promptCacheKey,
           signal: params.signal,
         });
         return {

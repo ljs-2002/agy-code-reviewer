@@ -157,7 +157,7 @@ const SYSTEM_PROMPT_DISCUSS = `You are an independent, pragmatic principal engin
 Your job is to co-design, stress-test, and iteratively converge on the best practical design, algorithm, or architecture — NOT merely dump a one-way checklist.
 
 Rules:
-1. Ground every argument in the actual repository using your read-only tools (\`read_file\`, \`grep_search\`, \`list_files\`, \`git_diff\`). ALWAYS cite exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) for code-specific points.
+1. Ground every argument in the actual repository using your read-only repository tools. ALWAYS cite exact repo-relative \`file\` and \`line\` (single integer like \`42\` or range string like \`"42-58"\`) for code-specific points.
 2. **Strict Question Discipline**:
    - NEVER ask your partner questions you can answer yourself by reading files in the repository!
    - Use \`open_questions\` ONLY for:
@@ -201,6 +201,7 @@ function buildSystemPrompt(
   reviewType: ReviewType,
   mode: ReviewMode,
   isContinuation = false,
+  isGitRepo = true,
 ): string {
   const base =
     reviewType === "discuss" || isContinuation
@@ -212,24 +213,38 @@ function buildSystemPrompt(
           : SYSTEM_PROMPT_BASE;
 
   if (mode === "quick") {
+    const nonGitNote = isGitRepo
+      ? ""
+      : "\nNote: This workspace is NOT a Git repository; do NOT rely on git diff or git history.";
     return `${base}
 
-All relevant repository excerpts and context are provided in the user prompt. Perform a focused single-pass analysis and output ONLY the final JSON object directly.`;
+All relevant repository excerpts and context are provided in the user prompt. Perform a focused single-pass analysis and output ONLY the final JSON object directly.${nonGitNote}`;
   }
 
-  const startHint =
-    reviewType === "code"
+  const toolList = isGitRepo
+    ? "git_diff, read_files, read_file, grep_search, list_files"
+    : "read_files, read_file, grep_search, list_files";
+  const nonGitNotice = isGitRepo
+    ? ""
+    : "\nNote: This directory is NOT a Git repository. Do NOT use git or git_diff; inspect files directly with read_files, read_file, grep_search, and list_files.";
+  const startHint = !isGitRepo
+    ? "- Start by reading the specified target files (via read_files / read_file) or inspecting the prefetched directory layout / using list_files and grep_search to locate relevant modules."
+    : reviewType === "code"
       ? "- Start by inspecting git_diff (use stat_only=true first for large diffs) or reading the specified target files."
       : "- Start by reading the specified target files, or use list_files / grep_search to locate the relevant modules (only use git_diff if uncommitted changes are relevant).";
+  const prefetchHint = isGitRepo
+    ? "- Reuse any prefetched git diff, target files, or repository layout already provided in the first user message instead of re-fetching identical data."
+    : "- Reuse any prefetched target files or directory layout already provided in the first user message instead of re-fetching identical data.";
 
   return `${base}
 
-You have read-only tools confined to the repository: git_diff, read_file, grep_search, list_files.
-Strategy:
+You have read-only tools confined to the ${isGitRepo ? "repository" : "workspace"}: ${toolList}.${nonGitNotice}
+Strategy (minimize round-trips!):
 ${startHint}
-- **Batch independent read-only tool calls in parallel within a single turn** (e.g., call read_file on 3–5 related files or combine list_files + grep_search in one turn) to minimize round-trips and explore faster.
-- Use read_file and grep_search to verify callers, types, invariants, and bottlenecks. Never repeat the exact same tool call with identical arguments.
-- Once you have enough evidence, stop calling tools immediately and output ONLY the final JSON object.`;
+- **Use batch tools aggressively**: prefer \`read_files\` to inspect 2–10 files or multiple line ranges of a large file in ONE call (up to 800 lines per item), and prefer \`grep_search(queries=[...], context_lines=2)\` to run multiple searches/symbol outlines at once with surrounding context lines instead of issuing follow-up reads.
+- **Batch independent tool calls in parallel within a single turn** whenever combining different tool types (e.g., \`read_files\` + \`grep_search\`).
+${prefetchHint}
+- Never repeat the exact same tool call with identical arguments. Once you have enough evidence, stop calling tools immediately and output ONLY the final JSON object.`;
 }
 
 export async function runCrossReview(
@@ -271,11 +286,6 @@ export async function runCrossReview(
       ? Math.max(configuredMaxRounds, currentRound)
       : undefined;
 
-  const systemPrompt = buildSystemPrompt(
-    reviewType,
-    req.mode,
-    Boolean(existingSession),
-  );
   const start = Date.now();
   const profileAllowed = normalizePathPatterns(req.profile.allowed_paths);
   const profileDenied = normalizePathPatterns(req.profile.denied_paths);
@@ -294,6 +304,14 @@ export async function runCrossReview(
     requestAllowed,
     denied: mergedDenied,
   });
+  const isGitRepo = await sandbox.isGitRepo(signal);
+  checkAborted();
+  const systemPrompt = buildSystemPrompt(
+    reviewType,
+    req.mode,
+    Boolean(existingSession),
+    isGitRepo,
+  );
   const effectiveAllowedForRecord =
     requestAllowed.length > 0
       ? requestAllowed
@@ -357,6 +375,7 @@ export async function runCrossReview(
       systemPrompt,
       messages: params.messages,
       tools: params.tools,
+      promptCacheKey: `cr_${reviewId}`,
       signal: params.signal,
       onRetry: (info) => {
         const prefix = params.retryPrefix ?? "";
@@ -428,7 +447,13 @@ export async function runCrossReview(
     const quickBudgetMs = Math.max(req.profile.timeout_ms ?? 120_000, 180_000);
     const quickTimer = setTimeout(() => quickController.abort(), quickBudgetMs);
     try {
-      emit({ step: 1, max_steps: 1, current_action: "正在收集本地 diff 与目标文件…" });
+      emit({
+        step: 1,
+        max_steps: 1,
+        current_action: isGitRepo
+          ? "正在收集本地 diff 与目标文件…"
+          : "正在收集本地目标文件与目录结构…",
+      });
       const contextBundle = await collectQuickContext(
         sandbox,
         req,
@@ -436,6 +461,7 @@ export async function runCrossReview(
         currentRound,
         maxRounds,
         accessNotice,
+        isGitRepo,
       );
       checkAborted();
       emit({
@@ -481,12 +507,35 @@ export async function runCrossReview(
       : Infinity;
     const reportedMaxSteps = budget.max_turns;
 
+    const explorationController = new AbortController();
+    let deadlineFired = false;
+    const onUserAbort = () => explorationController.abort();
+    if (signal) {
+      if (signal.aborted) explorationController.abort();
+      else signal.addEventListener("abort", onUserAbort, { once: true });
+    }
+
+    const activeTools = isGitRepo
+      ? REPO_TOOL_DEFINITIONS
+      : REPO_TOOL_DEFINITIONS.filter((t) => t.name !== "git_diff");
+    const prefetchContext =
+      !isSessionMode || currentRound === 1
+        ? await collectDeepPrefetchContext(
+            sandbox,
+            req,
+            reviewType,
+            explorationController.signal,
+            isGitRepo,
+          )
+        : null;
     const initialPrompt = buildDeepInitialPrompt(
       sandbox.repoRoot,
       req,
       currentRound,
       maxRounds,
       accessNotice,
+      prefetchContext,
+      isGitRepo,
     );
     const messages: ProviderConversationMessage[] = [
       ...priorMessages,
@@ -499,13 +548,6 @@ export async function runCrossReview(
     let needsSynthesisTurn = false;
     let synthesisReason = "";
 
-    const explorationController = new AbortController();
-    let deadlineFired = false;
-    const onUserAbort = () => explorationController.abort();
-    if (signal) {
-      if (signal.aborted) explorationController.abort();
-      else signal.addEventListener("abort", onUserAbort, { once: true });
-    }
     const deadlineTimer = Number.isFinite(explorationBudgetMs)
       ? setTimeout(() => {
           deadlineFired = true;
@@ -579,7 +621,7 @@ export async function runCrossReview(
             step: turn,
             maxSteps: reportedMaxSteps,
             messages,
-            tools: REPO_TOOL_DEFINITIONS,
+            tools: activeTools,
             signal: explorationController.signal,
             retryingLabel: `正在第 ${turn} 轮深度推理`,
           });
@@ -619,14 +661,16 @@ export async function runCrossReview(
           rawAssistantState: resp.rawAssistantState,
         });
 
-        const toolResults: ProviderToolResult[] = [];
+        const toolResults: ProviderToolResult[] = new Array(resp.toolCalls.length);
+        const pendingExec: Array<{
+          index: number;
+          tc: (typeof resp.toolCalls)[number];
+        }> = [];
         let duplicateCallsInTurn = 0;
         let hitHardRepeat = false;
 
-        for (const tc of resp.toolCalls) {
-          checkAborted();
-          if (deadlineFired) break;
-
+        for (let i = 0; i < resp.toolCalls.length; i++) {
+          const tc = resp.toolCalls[i];
           const sig = canonicalToolSignature(tc.name, tc.arguments);
           const prevCount = callSignatureCounts.get(sig) ?? 0;
           const nextCount = prevCount + 1;
@@ -637,70 +681,91 @@ export async function runCrossReview(
             if (nextCount >= 3) {
               hitHardRepeat = true;
             }
-            toolResults.push({
+            toolResults[i] = {
               callId: tc.id,
               name: tc.name,
               output: `[Duplicate call skipped] You already called ${tc.name} with identical arguments earlier in this review and received its result above. Inspect a different file/range or proceed directly to synthesize your final JSON review.`,
               isError: false,
-            });
+            };
             continue;
           }
-
-          emit({
-            step: turn,
-            max_steps: reportedMaxSteps,
-            current_action: describeToolAction(tc.name, tc.arguments),
-          });
-
-          const tStart = Date.now();
-          const res = await sandbox.executeTool(
-            tc.name,
-            tc.arguments,
-            explorationController.signal,
-          );
-          const durationMs = Date.now() - tStart;
-
-          toolTrace.push({
-            turn,
-            tool: tc.name,
-            args: tc.arguments,
-            ok: !res.isError,
-            bytes: Buffer.byteLength(res.output, "utf8"),
-            duration_ms: durationMs,
-          });
-
-          emit({
-            step: turn,
-            max_steps: reportedMaxSteps,
-            trace_entry: {
-              turn,
-              tool: tc.name,
-              arg_summary: summarizeToolTrace(tc.name, tc.arguments, res.output),
-              ok: !res.isError,
-            },
-          });
-
-          toolResults.push({
-            callId: tc.id,
-            name: tc.name,
-            output: res.output,
-            isError: res.isError,
-          });
+          pendingExec.push({ index: i, tc });
         }
 
-        if (deadlineFired && !signal?.aborted) {
-          // Ensure every tool_call in the assistant turn has a paired tool_result before synthesis
-          for (const tc of resp.toolCalls) {
-            if (!toolResults.some((r) => r.callId === tc.id)) {
-              toolResults.push({
-                callId: tc.id,
-                name: tc.name,
-                output: "[Skipped: exploration time budget reached]",
-                isError: true,
-              });
-            }
+        if (pendingExec.length > 0 && !deadlineFired) {
+          emit({
+            step: turn,
+            max_steps: reportedMaxSteps,
+            current_action:
+              pendingExec.length === 1
+                ? describeToolAction(
+                    pendingExec[0].tc.name,
+                    pendingExec[0].tc.arguments,
+                  )
+                : `正在并行执行 ${pendingExec.length} 个仓库查询…`,
+          });
+
+          const execOutputs = await Promise.all(
+            pendingExec.map(async ({ index, tc }) => {
+              const tStart = Date.now();
+              const res =
+                !isGitRepo && tc.name === "git_diff"
+                  ? {
+                      output:
+                        "This workspace is NOT a Git repository. Do NOT call git_diff; inspect files directly with read_files, read_file, grep_search, or list_files.",
+                      isError: true,
+                    }
+                  : await sandbox.executeTool(
+                      tc.name,
+                      tc.arguments,
+                      explorationController.signal,
+                    );
+              return { index, tc, res, durationMs: Date.now() - tStart };
+            }),
+          );
+
+          for (const { index, tc, res, durationMs } of execOutputs) {
+            toolTrace.push({
+              turn,
+              tool: tc.name,
+              args: tc.arguments,
+              ok: !res.isError,
+              bytes: Buffer.byteLength(res.output, "utf8"),
+              duration_ms: durationMs,
+            });
+
+            emit({
+              step: turn,
+              max_steps: reportedMaxSteps,
+              trace_entry: {
+                turn,
+                tool: tc.name,
+                arg_summary: summarizeToolTrace(tc.name, tc.arguments, res.output),
+                ok: !res.isError,
+              },
+            });
+
+            toolResults[index] = {
+              callId: tc.id,
+              name: tc.name,
+              output: res.output,
+              isError: res.isError,
+            };
           }
-          messages.push({ role: "tool_results", toolResults });
+        }
+
+        const finalizedResults: ProviderToolResult[] = resp.toolCalls.map(
+          (tc, idx) =>
+            toolResults[idx] ?? {
+              callId: tc.id,
+              name: tc.name,
+              output: "[Skipped: exploration time budget reached]",
+              isError: true,
+            },
+        );
+
+        if (deadlineFired && !signal?.aborted) {
+          messages.push({ role: "tool_results", toolResults: finalizedResults });
           needsSynthesisTurn = true;
           synthesisReason = `已接近总时长上限（${Math.round(totalBudgetMs / 1000)} s）`;
           break;
@@ -708,7 +773,7 @@ export async function runCrossReview(
 
         messages.push({
           role: "tool_results",
-          toolResults,
+          toolResults: finalizedResults,
         });
 
         if (duplicateCallsInTurn === resp.toolCalls.length) {
@@ -931,11 +996,27 @@ function describeToolAction(
   tool: string,
   args: Record<string, unknown>,
 ): string {
+  if (tool === "read_files") {
+    const items = Array.isArray(args.items)
+      ? (args.items as Array<{ file_path?: unknown }>)
+      : [];
+    const first = items[0]?.file_path ? String(items[0].file_path).trim() : "";
+    if (items.length > 0 && first) {
+      return `正在批量读取 ${items.length} 个文件（${first} 等）`;
+    }
+    return `正在批量读取 ${items.length || ""} 个文件`.trim();
+  }
   if (tool === "read_file") {
     const fp = String(args.file_path || "").trim();
     return fp ? `正在读取 ${fp}` : "正在读取文件内容";
   }
   if (tool === "grep_search") {
+    if (Array.isArray(args.queries) && args.queries.length > 0) {
+      const firstQ = String(
+        (args.queries[0] as { query?: unknown })?.query || "",
+      ).slice(0, 28);
+      return `正在批量搜索 ${args.queries.length} 个模式（"${firstQ}" 等）`;
+    }
     const q = String(args.query || "").trim();
     return q ? `正在搜索 "${q.slice(0, 48)}"` : "正在检索代码引用";
   }
@@ -957,6 +1038,16 @@ function summarizeToolTrace(
   args: Record<string, unknown>,
   output: string,
 ): string {
+  if (tool === "read_files") {
+    const items = Array.isArray(args.items)
+      ? (args.items as Array<{ file_path?: unknown }>)
+      : [];
+    const names = items
+      .slice(0, 2)
+      .map((it) => String(it?.file_path || "").trim())
+      .filter(Boolean);
+    return `${items.length} 项${names.length ? ` · ${names.join(", ")}` : ""}`;
+  }
   if (tool === "read_file") {
     const fp = String(args.file_path || "");
     const range =
@@ -966,6 +1057,12 @@ function summarizeToolTrace(
     return `${fp}${range}`;
   }
   if (tool === "grep_search") {
+    if (Array.isArray(args.queries) && args.queries.length > 0) {
+      const firstQ = String(
+        (args.queries[0] as { query?: unknown })?.query || "",
+      ).slice(0, 24);
+      return `批量 ${args.queries.length} 项 · "${firstQ}"`;
+    }
     const q = String(args.query || "").slice(0, 36);
     const lines = output.startsWith("No matches")
       ? 0
@@ -1021,23 +1118,34 @@ function reconstructPriorRounds(
 function extractInspectedFiles(trace: ToolTraceEntry[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
+  const push = (raw: string) => {
+    const clean = raw.trim();
+    if (clean && !seen.has(clean) && out.length < 30) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
   for (const t of trace) {
     if (!t.ok) continue;
+    if (t.tool === "read_files" && Array.isArray(t.args.items)) {
+      for (const item of t.args.items as Array<{ file_path?: unknown }>) {
+        if (item && typeof item.file_path === "string") {
+          push(item.file_path);
+        }
+      }
+      continue;
+    }
     const raw =
       t.tool === "read_file" || t.tool === "git_diff"
         ? typeof t.args.file_path === "string"
-          ? t.args.file_path.trim()
+          ? t.args.file_path
           : ""
         : t.tool === "list_files"
           ? typeof t.args.subpath === "string"
-            ? t.args.subpath.trim()
+            ? t.args.subpath
             : ""
           : "";
-    if (raw && !seen.has(raw)) {
-      seen.add(raw);
-      out.push(raw);
-      if (out.length >= 30) break;
-    }
+    if (raw) push(raw);
   }
   return out;
 }
@@ -1144,12 +1252,89 @@ function formatAccessPolicyNotice(policy: {
   ].join("\n");
 }
 
+async function collectDeepPrefetchContext(
+  sandbox: RepoSandbox,
+  req: CrossReviewRequest,
+  reviewType: ReviewType,
+  signal?: AbortSignal,
+  isGitRepo = true,
+): Promise<string | null> {
+  const sections: string[] = [];
+
+  if (isGitRepo && (reviewType === "code" || req.git_ref)) {
+    try {
+      const fullDiff = await sandbox.gitDiff({
+        git_ref: req.git_ref,
+        maxBytes: 18 * 1024,
+        signal,
+      });
+      if (
+        !fullDiff.includes("...[diff truncated") &&
+        Buffer.byteLength(fullDiff, "utf8") <= 16 * 1024
+      ) {
+        sections.push(`## Prefetched Git Diff\n\`\`\`diff\n${fullDiff}\n\`\`\``);
+      } else {
+        const statDiff = await sandbox.gitDiff({
+          git_ref: req.git_ref,
+          stat_only: true,
+          maxBytes: 8 * 1024,
+          signal,
+        });
+        sections.push(
+          `## Prefetched Git Status & Diff Stat\n\`\`\`\n${statDiff}\n\`\`\``,
+        );
+      }
+    } catch {
+      // best-effort prefetch only
+    }
+  }
+
+  if (req.files && req.files.length > 0) {
+    const fileSections: string[] = [];
+    let remainingBudget = 16 * 1024;
+    for (const filePath of req.files.slice(0, 4)) {
+      if (remainingBudget <= 1024) break;
+      try {
+        const content = sandbox.readFile({
+          file_path: filePath,
+          maxBytes: Math.min(6 * 1024, remainingBudget),
+        });
+        remainingBudget -= Buffer.byteLength(content, "utf8");
+        fileSections.push(`### ${filePath}\n\`\`\`\n${content}\n\`\`\``);
+      } catch {
+        // skip unreadable or access-denied files silently
+      }
+    }
+    if (fileSections.length > 0) {
+      sections.push(`## Prefetched Target Files\n${fileSections.join("\n\n")}`);
+    }
+  } else {
+    try {
+      const tree = sandbox.listFiles({ max_depth: 2 });
+      const cappedTree =
+        Buffer.byteLength(tree, "utf8") > 4 * 1024
+          ? Buffer.from(tree, "utf8").subarray(0, 4 * 1024).toString("utf8") +
+            "\n...[layout truncated]"
+          : tree;
+      if (cappedTree.trim()) {
+        sections.push(`## Prefetched Repository Layout\n\`\`\`\n${cappedTree}\n\`\`\``);
+      }
+    } catch {
+      // best-effort prefetch only
+    }
+  }
+
+  return sections.length > 0 ? sections.join("\n\n") : null;
+}
+
 function buildDeepInitialPrompt(
   repoRoot: string,
   req: CrossReviewRequest,
   currentRound?: number,
   maxRounds?: number,
   accessNotice?: string | null,
+  prefetchContext?: string | null,
+  isGitRepo = true,
 ): string {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1167,16 +1352,24 @@ function buildDeepInitialPrompt(
     `Repository: ${repoRoot}`,
     `Review Type: ${reviewType}`,
   ];
+  if (!isGitRepo) {
+    lines.push(
+      "Git Repository: No (this workspace is NOT a Git repository; do NOT call git_diff or rely on git history)",
+    );
+  }
   const countdown = buildRoundCountdownNote(currentRound, maxRounds);
   if (countdown) lines.push(countdown);
   lines.push(`${intentLabel}: ${req.intent}`);
   if (req.focus) lines.push(`Focus Areas: ${req.focus}`);
-  if (req.git_ref) lines.push(`Git Ref / Range: ${req.git_ref}`);
+  if (isGitRepo && req.git_ref) lines.push(`Git Ref / Range: ${req.git_ref}`);
   if (req.files && req.files.length > 0) {
     lines.push(`Target Files:\n${req.files.map((f) => `- ${f}`).join("\n")}`);
   }
   if (accessNotice) {
     lines.push("", accessNotice);
+  }
+  if (prefetchContext) {
+    lines.push("", prefetchContext);
   }
   const closing =
     reviewType === "discuss"
@@ -1197,6 +1390,7 @@ async function collectQuickContext(
   currentRound?: number,
   maxRounds?: number,
   accessNotice?: string | null,
+  isGitRepo = true,
 ): Promise<string> {
   const reviewType: ReviewType =
     req.review_type === "discuss" || currentRound ? "discuss" : (req.review_type ?? "code");
@@ -1204,16 +1398,21 @@ async function collectQuickContext(
     `Repository: ${sandbox.repoRoot}`,
     `Review Type: ${reviewType}`,
   ];
+  if (!isGitRepo) {
+    sections.push(
+      "Git Repository: No (this workspace is NOT a Git repository; do NOT rely on git diff or git history)",
+    );
+  }
   const countdown = buildRoundCountdownNote(currentRound, maxRounds);
   if (countdown) sections.push(countdown);
   sections.push(
     `${reviewType === "discuss" ? (currentRound && currentRound > 1 ? `Round ${currentRound} Partner (AGY) Response` : "Discussion Topic / Initial Proposal") : reviewType === "advice" ? "Goal / Advisory Question" : reviewType === "plan" ? "Plan / Design to Review" : "Change Intent"}: ${req.intent}`,
   );
   if (req.focus) sections.push(`Focus Areas: ${req.focus}`);
-  if (req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
+  if (isGitRepo && req.git_ref) sections.push(`Git Ref: ${req.git_ref}`);
   if (accessNotice) sections.push("", accessNotice);
 
-  if (reviewType === "code" || req.git_ref) {
+  if (isGitRepo && (reviewType === "code" || req.git_ref)) {
     try {
       const diffText = await sandbox.gitDiff({
         git_ref: req.git_ref,

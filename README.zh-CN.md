@@ -11,7 +11,7 @@
     <a href="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml"><img src="https://github.com/ljs-2002/agy-code-reviewer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Antigravity-Global_Plugin-111827?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/MCP_App-Interactive_UI-2563eb?style=flat-square" alt="MCP App" />
-    <img src="https://img.shields.io/badge/version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
+    <img src="https://img.shields.io/badge/version-1.7.0-10b981?style=flat-square" alt="Version 1.7.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="Node 20+" />
     <img src="https://img.shields.io/badge/license-MIT-6b7280?style=flat-square" alt="MIT License" />
   </p>
@@ -40,7 +40,7 @@
   - `advice`：面向算法优化、性能调优或重构思路提出带精确 `[file:line]` 的可执行建议，并直接展开返回给主对话。
   - `discuss` *（+ 通用 `session_id` 追问续聊）*：主模型与外部模型的**回合制双向讨论**（默认 6 轮可在配置档/单次自定义，双边显式剩余轮次倒计时与软收敛提醒，折叠旧轮原始工具输出不爆窗，区分 `[技术探讨]` 与 `[需用户拍板]` 问题，单会话演进式长报告 + UI「讨论过程」时间线 Tab）；也能对任意已有审查结果用 `session_id` 直接追问辩论。
 - **Deep / Quick 双审查模式**：
-  - `deep` *（默认）*：MCP 内置多轮只读 Mini-Agent，配备 4 个仓库沙箱工具（`git_diff`、`read_file`、`grep_search`、`list_files`），支持单轮并行工具批处理、重复调用防循环与独立最终汇总轮。
+  - `deep` *（默认）*：MCP 内置多轮只读 Mini-Agent，配备 5 个仓库沙箱工具（`git_diff`、`read_files`、`read_file`、`grep_search`、`list_files`），支持单次批量读 10 个文件/行段（单文件上限 800 行）、`grep_search` 批量查询与 `context_lines` 上下文行、Turn 1 本地预取 diff/目录、发起前自动探测非 Git 目录（跳过 `git_diff` 并引导直接读文件）、同轮工具并发执行、Prompt Cache 加速（`prompt_cache_key` / `cache_control`，不支持的中转站自动 400 回退）、`parallel_tool_calls: true`、防重复调用与独立最终汇总轮。
   - `quick`：单轮快速核查当前 diff 与目标文件。
 - **文件访问控制（白名单 / 黑名单）**：支持在**配置档设置面板**和**单次 `cross_review` 调用参数**中同时配置 `allowed_paths`（仅允许访问）与 `denied_paths`（禁止访问，支持相对路径、目录与通配符如 `src/**`、`secrets/`、`*.csv`）。遵循最小权限原则：黑名单优先级高于白名单，单次白名单仅与配置档白名单取交集，全链路覆盖 `read_file`、`grep_search`、`list_files` 与 `git_diff`（含 `--stat` 与 `status --short`）。
 - **灵活探索预算预设**：按配置档自由选择 5 档预算 —— **轻量**（10 轮 / 3m）、**标准**（25 轮 / 6m）、**深度**（50 轮 / 12m）、**不限轮数**（不限 / 20m）与 **自定义**。
@@ -98,7 +98,7 @@ flowchart LR
 
 ### 方式一：下载绿色发布包安装 *（推荐，零构建）*
 
-1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.6.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/ljs-2002/agy-code-reviewer/releases) 下载 `code-reviewer-v1.7.0.zip`。
 2. 将压缩包中的 `code-reviewer/` 目录解压到 Antigravity 全局插件目录：
    - **Windows**：`C:\Users\<用户名>\.gemini\config\plugins\code-reviewer\`
    - **macOS / Linux**：`~/.gemini/config/plugins/code-reviewer/`
@@ -159,11 +159,11 @@ npm run build
 npm run typecheck   # 服务端与前端 TypeScript 严格检查
 npm run dev:ui      # 启动带内置 Mock 数据的前端独立预览
 npm run build       # 构建 dist/server.cjs + dist/ui.html 并同步到本机 AGY 插件目录
-npm test            # 运行全部 10 组异步 MCP E2E 与安全回归测试
+npm test            # 运行全部 12 组异步 MCP E2E 与安全回归测试
 npm run pack        # 构建、同步并打包 release/code-reviewer-v<version>.zip
 ```
 
-推送版本标签（例如 `git tag v1.6.0 && git push origin v1.6.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+推送版本标签（例如 `git tag v1.7.0 && git push origin v1.7.0`）会自动触发 `.github/workflows/release.yml` 完成类型检查、构建、E2E 测试、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
 
 前后端接口契约详见 [UI_CONTRACT.md](UI_CONTRACT.md)。
 
